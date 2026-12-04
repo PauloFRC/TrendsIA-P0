@@ -6,6 +6,9 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from unidiff.errors import UnidiffParseError
+from unidiff.patch import PatchSet
+
 from diff_analyzer.errors import ConfigurationError, ErrorCode, InputError
 
 # Keep the output a plain, parsable whole-repository diff
@@ -97,6 +100,9 @@ class Range:
 
 GitMode = WorkingTree | Staged | Commit | Range
 _DEFAULT_MODE = WorkingTree()
+_INVALID_DIFF_MESSAGE = (
+    "O conteúdo não é um diff unificado válido. "
+)
 
 
 def read_diff(source: str, mode: GitMode = _DEFAULT_MODE) -> str:
@@ -112,6 +118,15 @@ def read_diff(source: str, mode: GitMode = _DEFAULT_MODE) -> str:
             code=ErrorCode.GIT_MODE_REQUIRES_REPO,
         )
     return _read_file(path).decode("utf-8", errors="replace")
+
+
+def validate_diff(diff: str) -> None:
+    try:
+        patch = PatchSet(diff)
+    except UnidiffParseError:
+        raise InputError(_INVALID_DIFF_MESSAGE, code=ErrorCode.INVALID_DIFF_FORMAT) from None
+    if not patch:
+        raise InputError(_INVALID_DIFF_MESSAGE, code=ErrorCode.INVALID_DIFF_FORMAT)
 
 
 def _check_ref(ref: str, flag: str) -> None:

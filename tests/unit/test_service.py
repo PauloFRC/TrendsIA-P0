@@ -36,3 +36,13 @@ def test_empty_diff_is_an_input_error_without_calling_the_llm(name: FixtureName)
 
     assert excinfo.value.code is ErrorCode.EMPTY_DIFF
     assert client.calls == []
+
+
+def test_malformed_diff_is_an_input_error_without_calling_the_llm() -> None:
+    client = FakeLLMClient()
+
+    with pytest.raises(InputError) as excinfo:
+        analyze(AnalysisRequest(str(fixture_path("malformed"))), client)
+
+    assert excinfo.value.code is ErrorCode.INVALID_DIFF_FORMAT
+    assert client.calls == []

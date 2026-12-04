@@ -10,7 +10,15 @@ from pathlib import Path
 
 import pytest
 
-from diff_analyzer.diff_source import Commit, GitMode, Range, Staged, WorkingTree, read_diff
+from diff_analyzer.diff_source import (
+    Commit,
+    GitMode,
+    Range,
+    Staged,
+    WorkingTree,
+    read_diff,
+    validate_diff,
+)
 from diff_analyzer.errors import ConfigurationError, ErrorCode, InputError
 from diff_analyzer.llm_client import LLMResponse
 from diff_analyzer.service import AnalysisRequest, analyze
@@ -616,3 +624,71 @@ def test_range_without_dots_is_rejected() -> None:
 
     assert excinfo.value.code is ErrorCode.INVALID_GIT_RANGE
     assert ".." in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "diff",
+    [
+        fixture_text("valid"),
+        fixture_text("binary"),
+        fixture_text("oversized"),
+        fixture_text("fake_secret"),
+        "--- a.txt\n+++ b.txt\n@@ -1 +1 @@\n-old\n+new\n",
+        (
+            "From 1234567 Mon Sep 17 00:00:00 2001\n"
+            "Subject: [PATCH] change\n\n"
+            "diff --git a/a.txt b/a.txt\n"
+            "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n"
+        ),
+    ],
+    ids=["valid", "binary", "oversized", "fake-secret", "plain-unified", "format-patch"],
+)
+def test_validate_diff_accepts_valid_unified_diffs(diff: str) -> None:
+    validate_diff(diff)
+
+
+def test_validate_diff_accepts_hunkless_git_diffs(repo: Path) -> None:
+    # Mode-only change
+    (repo / "a.txt").chmod(0o755)
+    validate_diff(read_diff(str(repo)))
+    commit_all(repo, "chmod")
+
+    # Empty new file
+    write(repo / "empty.txt", "")
+    git(repo, "add", "empty.txt")
+    validate_diff(read_diff(str(repo), Staged()))
+    commit_all(repo, "empty file")
+
+    # Pure rename
+    git(repo, "mv", "b.txt", "b-renamed.txt")
+    validate_diff(read_diff(str(repo), Staged()))
+    commit_all(repo, "rename")
+
+    # Binary file diff
+    (repo / "img.bin").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x01\x02")
+    git(repo, "add", "img.bin")
+    validate_diff(read_diff(str(repo), Staged()))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        fixture_text("malformed"),
+        "+line without headers\n",
+        "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n-only one\n",
+        "--- a.txt\n+++ b.txt\n@@ -1,1 +1,1 @@\nSECRET_SENTINEL_12345\n",
+    ],
+    ids=["plain-text", "fragment", "truncated-hunk", "corrupted-hunk-line"],
+)
+def test_validate_diff_rejects_non_diff_and_corrupted_input(text: str) -> None:
+    with pytest.raises(InputError) as excinfo:
+        validate_diff(text)
+
+    err = excinfo.value
+    assert err.code is ErrorCode.INVALID_DIFF_FORMAT
+    assert err.exit_code == 3
+    assert "diff" in err.message.lower()
+    assert ".diff" in err.message
+    assert "git" in err.message.lower()
+    assert "SECRET_SENTINEL_12345" not in err.message
+    assert "UnidiffParseError" not in traceback_text(err)

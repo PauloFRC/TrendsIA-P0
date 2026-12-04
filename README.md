@@ -121,7 +121,7 @@ Saída real, gerada com o modelo `qwen2.5-coder:7b` em um servidor local:
 | ------ | ----------- |
 | 0 | Sucesso |
 | 2 | Argumento inválido |
-| 3 | Entrada inválida ou vazia (arquivo inexistente, diff vazio, referência git inválida) |
+| 3 | Entrada inválida ou vazia (arquivo inexistente, diff vazio, conteúdo fora do formato de diff, referência git inválida) |
 | 4 | Configuração inválida no `.env` ou git ausente |
 | 5 | Credencial recusada (HTTP 401/403) |
 | 6 | LLM inacessível ou tempo esgotado |
@@ -163,7 +163,6 @@ Linters e checadores de tipo acham violações de regras fixas, mas nenhum expli
 
 - **O modelo erra e omite.** Modelos podem não entender o código e os motivos das mudanças, especialmente por não ter o contexto do projeto inteiro, mas apenas o diff.
 - **Corte silencioso.** Alguns servidores cortam uma entrada maior que o contexto sem avisar. O sistema não detecta isso e a resposta pode ignorar parte do diff ou o prompt.
-- **Validações ausentes:** o conteúdo não é validado como diff.
 - **Injeção de prompt.** Texto dentro do diff ainda pode mudar a resposta do modelo.
 - **Repositório de outra pessoa.** Um repositório pode configurar comandos para o git executar. Ao gerar o diff, a CLI desativa os que o git conhece para isso: fsmonitor, hooks, filtros definidos no repositório, verificação de assinatura, download de objetos ausentes e diff externo em submódulos. Filtros de configuração global ou do sistema, como o do Git LFS, continuam valendo.
 - **Raiz da árvore de trabalho.** No modo padrão, o diff usa a raiz do checkout selecionado. Se o Git informar outra raiz, a CLI encerra com código 3 antes de enviar o diff ao LLM. Essa checagem não isola o Git de repositórios não confiáveis.

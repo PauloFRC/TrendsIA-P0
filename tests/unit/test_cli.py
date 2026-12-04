@@ -340,6 +340,20 @@ def test_empty_diff_exits_3_without_calling_the_llm(capsys: pytest.CaptureFixtur
     assert client.calls == []
 
 
+def test_malformed_diff_exits_3_without_calling_the_llm(capsys: pytest.CaptureFixture[str]) -> None:
+    client = FakeLLMClient()
+
+    code = run([str(fixture_path("malformed"))], client)
+
+    out, err = capsys.readouterr()
+    assert code == InputError.exit_code
+    assert out == ""
+    assert err.startswith("Erro: ")
+    assert "diff" in err.lower()
+    assert ".diff" in err
+    assert client.calls == []
+
+
 def test_malformed_range_exits_3(capsys: pytest.CaptureFixture[str]) -> None:
     code = run(["--range", "HEAD", "."], FakeLLMClient())
 

@@ -48,6 +48,7 @@ Não iniciado. Planejado: bloqueio de segredos no diff, proteção contra injeç
 | Política de credencial: `LLM_AUTH` explícito (`required` ou `none`), nunca inferido da URL | inferir pela URL; exigir chave sempre | Gateways locais podem exigir chave e servidores self-hosted remotos podem não exigir. `required` sem chave aborta antes de qualquer chamada de rede (exit 4, sem exibir valor); `none` envia um marcador interno e nunca lê `LLM_API_KEY`; 401/403 dá exit 5 e, com `none`, a mensagem sugere `LLM_AUTH=required`. |
 | Testes HTTP no nível do SDK: transporte `httpx2.MockTransport` injetado com `openai.DefaultHttpxClient(transport=...)` | `respx` | O SDK `openai` 3.x usa `httpx2` e o `respx` intercepta apenas o `httpx` clássico: interceptou 0 requisições do SDK quando testado. |
 | Timeouts e retries: `LLM_TIMEOUT_CONNECT` e `LLM_TIMEOUT_READ`. No máximo 2 novas tentativas com espera de 1 s e depois 2 s |
+| Validação de formato do diff | Rejeita diffs sem hunks ou linhas antes do primeiro cabeçalho | Rejeita texto comum e hunks corrompidos |
 
 ## Testes e resultados
 
@@ -66,7 +67,7 @@ Validação completa sobre `06d5e2c` (2026-11-19). As execuções com LLM real a
 | Falha de comunicação | Porta fechada | Exit 6 | Exit 6: `Não foi possível falar com o LLM ...` |
 | Erro do LLM | Modelo inexistente (404) e contexto excedido (400) | Exit 7 | Exit 7, mensagem de contexto |
 | Credencial ausente | `LLM_AUTH=required`, chave vazia | Exit 4 | **Falhou:** traceback, exit 1. Corrigido: reexecutado em 2026-11-19 sobre `06d5e2c`, exit 4 com mensagem clara, sem traceback |
-| Entrada fora do formato | Texto comum | Exit 3 | **Falhou:** exit 0, texto analisado. Permanece no código atual: verificado em 2026-11-19, o texto comum passa da validação e chega à chamada do LLM |
+| Entrada fora do formato | Texto comum (`malformed.diff`) e hunks corrompidos | Exit 3 sem chamar o LLM | **Falhou inicialmente** (exit 0, texto analisado). Corrigido: validado com `unidiff.PatchSet`, retorna exit 3 com orientação antes da chamada ao LLM (0 chamadas ao cliente) |
 
 ## Falhas e limitações
 
@@ -75,12 +76,14 @@ Validação completa sobre `06d5e2c` (2026-11-19). As execuções com LLM real a
 - **O que aconteceu:** com 4096 tokens de contexto no servidor local, um diff de 25367 caracteres voltou com HTTP 200 e só 2050 tokens lidos. A resposta cobriu somente parte dos arquivos.
 - **Por que permanece:** o protocolo não informa o corte.
 
+## Problemas Resolvidos
+
 ### Texto comum aceito como diff
 
-- **O que aconteceu:** um arquivo de texto comum é aceito como entrada e enviado ao LLM; a validação rejeita apenas entrada vazia e acima de `LLM_MAX_INPUT_CHARS`.
-- **Por que permanece:** a verificação de formato é planejada para o p0-intermediario.
-
-## Problemas Resolvidos
+- **O que aconteceu:** um arquivo de texto comum era aceito como entrada e enviado ao LLM (exit 0); a dependência `unidiff` estava declarada mas não era usada no código.
+- **Como foi identificado:** teste manual com texto comum e revisão do painel (achado #16).
+- **Como foi tratado:** `validate_diff()` em `diff_source.py` (chamada por `service.analyze()` após a checagem de diff vazio) valida o conteúdo com `unidiff.PatchSet` e rejeita com `InputError` (`ErrorCode.INVALID_DIFF_FORMAT`, exit 3) em caso de `UnidiffParseError` ou `PatchSet` vazio, com mensagem fixa que orienta o formato esperado e sem repassar a exceção do parser. Diffs git válidos sem hunks (renomeação pura, mudança de permissão, arquivo novo vazio, binários) e `git format-patch` continuam aceitos.
+- **O que aprendi:** `PatchSet` retorna uma coleção vazia (sem exceção) para texto comum e inclui trechos da linha inválida na mensagem de `UnidiffParseError`; por isso é necessário tratar ambos os casos e descartar a exceção original com `from None`.
 
 ### Segredos em mensagens de erro
 

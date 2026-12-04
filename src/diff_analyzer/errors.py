@@ -10,6 +10,7 @@ class ErrorCode(StrEnum):
     # Input errors (exit 3)
     INVALID_INPUT = "invalid_input"
     EMPTY_DIFF = "empty_diff"
+    INVALID_DIFF_FORMAT = "invalid_diff_format"
     DIFF_NOT_FOUND = "diff_not_found"
     DIFF_UNREADABLE = "diff_unreadable"
     INVALID_GIT_REF = "invalid_git_ref"
