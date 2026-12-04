@@ -100,9 +100,7 @@ class Range:
 
 GitMode = WorkingTree | Staged | Commit | Range
 _DEFAULT_MODE = WorkingTree()
-_INVALID_DIFF_MESSAGE = (
-    "O conteúdo não é um diff unificado válido. "
-)
+_INVALID_DIFF_MESSAGE = "O conteúdo não é um diff unificado. Use um .diff ou repositório git."
 
 
 def read_diff(source: str, mode: GitMode = _DEFAULT_MODE) -> str:
@@ -121,6 +119,7 @@ def read_diff(source: str, mode: GitMode = _DEFAULT_MODE) -> str:
 
 
 def validate_diff(diff: str) -> None:
+    """Reject content that `unidiff` cannot parse."""
     try:
         patch = PatchSet(diff)
     except UnidiffParseError:
