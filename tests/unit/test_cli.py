@@ -1,5 +1,6 @@
 """Tests for the command line: arguments, stdout/stderr split and exit codes."""
 
+import io
 import os
 import shutil
 import subprocess
@@ -102,6 +103,53 @@ def test_disabled_tls_verification_warns_on_stderr_before_building_the_client(
     code = main([str(diff_file)], client_factory=factory)
 
     assert code == 0
+
+
+TRUNCATION_WARNING = "Aviso: a resposta foi cortada pelo limite de tokens.\n"
+
+
+def test_answer_cut_by_the_token_limit_is_printed_with_a_warning_on_stderr(
+    diff_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code = run([str(diff_file)], FakeLLMClient(LLMResponse("Troca a por", "length")))
+
+    assert code == 0
+    assert capsys.readouterr() == ("Troca a por\n", TRUNCATION_WARNING)
+
+
+# Like a pipe: text reaches the log only on flush.
+class _BufferedStdout(io.StringIO):
+    def __init__(self, log: list[str]) -> None:
+        super().__init__()
+        self._log = log
+
+    def flush(self) -> None:
+        self._log.append(self.getvalue())
+        self.seek(0)
+        self.truncate()
+
+
+class _UnbufferedStderr(io.StringIO):
+    def __init__(self, log: list[str]) -> None:
+        super().__init__()
+        self._log = log
+
+    def write(self, text: str) -> int:
+        self._log.append(text)
+        return len(text)
+
+
+def test_truncation_warning_comes_after_the_answer_when_streams_share_a_log(
+    diff_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log: list[str] = []
+    monkeypatch.setattr("sys.stdout", _BufferedStdout(log))
+    monkeypatch.setattr("sys.stderr", _UnbufferedStderr(log))
+
+    code = run([str(diff_file)], FakeLLMClient(LLMResponse("Troca a por", "length")))
+
+    assert code == 0
+    assert "".join(log) == f"Troca a por\n{TRUNCATION_WARNING}"
 
 
 def test_answer_ending_in_newline_gets_no_extra_one(
@@ -301,12 +349,14 @@ def env_from_example(*, auth: str) -> None:
     Path(".env").write_text(text, encoding="utf-8")
 
 
-def run_with_real_client(argv: list[str]) -> tuple[int, list[httpx2.Request]]:
+def run_with_real_client(
+    argv: list[str], content: str | None = "Ok."
+) -> tuple[int, list[httpx2.Request]]:
     requests: list[httpx2.Request] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
-        message = {"role": "assistant", "content": "Ok."}
+        message = {"role": "assistant", "content": content}
         return httpx2.Response(
             200, json={"choices": [{"index": 0, "message": message, "finish_reason": "stop"}]}
         )
@@ -343,3 +393,18 @@ def test_env_example_with_auth_none_runs_without_a_key(
     assert code == 0
     assert capsys.readouterr() == ("Ok.\n", "")
     assert len(requests) == 1
+
+
+@pytest.mark.parametrize("content", [None, "", "  \n"], ids=["null", "empty", "blank"])
+def test_empty_answer_exits_7_with_nothing_on_stdout(
+    diff_file: Path, capsys: pytest.CaptureFixture[str], content: str | None
+) -> None:
+    env_from_example(auth="none")
+
+    code, _ = run_with_real_client([str(diff_file)], content)
+
+    assert code == LLMResponseError.exit_code
+    assert capsys.readouterr() == (
+        "",
+        "Erro: O LLM retornou uma resposta vazia para o modelo modelo:teste.\n",
+    )

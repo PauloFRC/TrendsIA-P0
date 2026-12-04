@@ -35,6 +35,11 @@ class LLMResponse:
     text: str
     finish_reason: str | None
 
+    @property
+    def truncated(self) -> bool:
+        """True when the answer was cut by the output-token limit."""
+        return self.finish_reason == "length"
+
 
 class LLMClient(Protocol):
     """Sends chat messages to a model and returns its answer."""
@@ -95,20 +100,31 @@ class OpenAIClient:
             ) from None
         except openai.BadRequestError as exc:
             raise _bad_request_error(settings.model, exc) from None
+        # 404 can mean an unknown model or a wrong path
+        except openai.NotFoundError as exc:
+            raise LLMResponseError(
+                f"O endpoint em {_safe_url(settings.base_url)} não encontrou o modelo."
+            ) from None
+        except (openai.RateLimitError, openai.InternalServerError):
+            raise LLMResponseError(
+                f"O LLM em {_safe_url(settings.base_url)} está indisponível."
+            ) from None
         except openai.OpenAIError as exc:
             raise _status_error(settings.model, exc) from None
-        # The SDK parses a JSON body without catching decode errors.
-        except json.JSONDecodeError:
+        # The SDK does not catch errors while decoding the body.
+        except (json.JSONDecodeError, UnicodeDecodeError):
             raise _unusable_response(settings.model) from None
         try:
             choice = completion.choices[0]
             content, finish_reason = choice.message.content, choice.finish_reason
         except (AttributeError, LookupError, TypeError):
             raise _unusable_response(settings.model) from None
-        if content is None:
-            return LLMResponse("", finish_reason)
-        if not isinstance(content, str):
+        if not isinstance(content, str | None):
             raise _unusable_response(settings.model) from None
+        if content is None or not content.strip():
+            raise LLMResponseError(
+                f"O LLM retornou uma resposta vazia para o modelo {settings.model}."
+            ) from None
         return LLMResponse(content, finish_reason)
 
 

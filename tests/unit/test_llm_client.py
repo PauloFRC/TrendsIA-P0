@@ -151,11 +151,27 @@ def test_response_is_parsed_into_text_and_finish_reason(finish_reason: str) -> N
     assert client.complete(MESSAGES) == LLMResponse("Sem problemas.", finish_reason)
 
 
-def test_null_content_is_returned_as_empty_text() -> None:
-    settings = Settings(model="modelo:3b", auth="none")
-    client = client_for(settings, lambda _: completion(None))
+@pytest.mark.parametrize(
+    ("finish_reason", "truncated"), [("stop", False), (None, False), ("length", True)]
+)
+def test_only_a_length_finish_reason_means_truncated(
+    finish_reason: str | None, truncated: bool
+) -> None:
+    assert LLMResponse("Ok.", finish_reason).truncated is truncated
 
-    assert client.complete(MESSAGES) == LLMResponse("", "stop")
+
+@pytest.mark.parametrize("finish_reason", ["stop", "length"])
+@pytest.mark.parametrize("content", [None, "", " \n\t "], ids=["null", "empty", "blank"])
+def test_empty_answer_is_a_response_error_naming_the_model(
+    content: str | None, finish_reason: str
+) -> None:
+    settings = Settings(model="modelo:3b", auth="none")
+    client = client_for(settings, lambda _: completion(content, finish_reason))
+
+    with pytest.raises(LLMResponseError) as excinfo:
+        client.complete(MESSAGES)
+
+    assert str(excinfo.value) == "O LLM retornou uma resposta vazia para o modelo modelo:3b."
 
 
 SHELL_SDK_SETTINGS = {
@@ -254,17 +270,52 @@ def test_timeout_is_an_unreachable_error(monkeypatch: pytest.MonkeyPatch) -> Non
         client_for(Settings(model="modelo:3b", auth="none"), handler).complete(MESSAGES)
 
 
-def test_http_error_is_a_response_error_naming_model_and_status() -> None:
+def test_unmapped_http_error_is_a_generic_response_error_naming_model_and_status() -> None:
     settings = Settings(model="modelo:3b", auth="none")
-    client = client_for(settings, lambda _: httpx2.Response(404, json={"error": "not found"}))
+    client = client_for(settings, lambda _: httpx2.Response(422, json={"error": "invalid"}))
 
     with pytest.raises(LLMResponseError) as excinfo:
         client.complete(MESSAGES)
 
     message = str(excinfo.value)
     assert "modelo:3b" in message
-    assert "404" in message
-    assert "NotFoundError" in message
+    assert "422" in message
+    assert "UnprocessableEntityError" in message
+    assert excinfo.value.__cause__ is None
+    assert excinfo.value.__suppress_context__
+
+
+def test_not_found_names_the_model_and_the_settings_to_check() -> None:
+    settings = Settings(base_url="http://llm.test:8000/v1", model="modelo:3b", auth="none")
+    client = client_for(settings, lambda _: httpx2.Response(404, json={"error": "not found"}))
+
+    with pytest.raises(LLMResponseError) as excinfo:
+        client.complete(MESSAGES)
+
+    assert str(excinfo.value) == (
+        "O endpoint em http://llm.test:8000 não encontrou o modelo modelo:3b (HTTP 404). "
+        "Confira LLM_MODEL na lista de modelos do endpoint e o caminho em LLM_BASE_URL."
+    )
+    assert excinfo.value.__cause__ is None
+    assert excinfo.value.__suppress_context__
+
+
+@pytest.mark.parametrize("status", [429, 500, 502, 503])
+def test_rate_limit_or_server_error_says_the_llm_is_unavailable_and_to_retry_later(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    # Skip the sleeps between SDK retries.
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    settings = Settings(base_url="http://llm.test:8000/v1", model="modelo:3b", auth="none")
+    client = client_for(settings, lambda _: httpx2.Response(status, json={"error": "busy"}))
+
+    with pytest.raises(LLMResponseError) as excinfo:
+        client.complete(MESSAGES)
+
+    assert str(excinfo.value) == (
+        f"O LLM em http://llm.test:8000 está indisponível ou sobrecarregado para o modelo "
+        f"modelo:3b (HTTP {status}). Tente novamente mais tarde."
+    )
     assert excinfo.value.__cause__ is None
     assert excinfo.value.__suppress_context__
 
@@ -383,6 +434,11 @@ def choice_with_content(content: object) -> httpx2.Response:
         choice_with_content(123),
         choice_with_content([{"type": "text", "text": "oi"}]),
         httpx2.Response(200, content=b"{oops", headers={"Content-Type": "application/json"}),
+        httpx2.Response(
+            200,
+            content=b'{"choices": [{"message": {"content": "\xff\xfe"}}]}',
+            headers={"Content-Type": "application/json"},
+        ),
     ],
     ids=[
         "no-choices",
@@ -393,6 +449,7 @@ def choice_with_content(content: object) -> httpx2.Response:
         "number-content",
         "list-content",
         "invalid-json",
+        "non-utf8-body",
     ],
 )
 def test_success_status_without_a_usable_choice_is_a_response_error(
@@ -422,10 +479,45 @@ def leaky_connection_error(request: httpx2.Request) -> httpx2.Response:
     raise httpx2.ConnectError(SENTINEL, request=request)
 
 
+def leaky_success(body: bytes) -> Handler:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200,
+            content=body,
+            headers={"Content-Type": "application/json", "X-Echo": SENTINEL},
+        )
+
+    return handler
+
+
 @pytest.mark.parametrize(
     "handler",
-    [leaky_status(400), leaky_status(401), leaky_connection_error],
-    ids=["http-error", "auth-error", "connection-error"],
+    [
+        leaky_status(400),
+        leaky_status(401),
+        leaky_status(404),
+        leaky_status(422),
+        leaky_status(429),
+        leaky_status(500),
+        leaky_status(503),
+        leaky_connection_error,
+        leaky_success(
+            json.dumps({"id": SENTINEL, "choices": [{"message": {"content": " "}}]}).encode()
+        ),
+        leaky_success(f'{{"id": "{SENTINEL}", "x": "\xff'.encode("latin-1")),
+    ],
+    ids=[
+        "http-error",
+        "auth-error",
+        "not-found",
+        "unmapped-status",
+        "rate-limit",
+        "server-error",
+        "unavailable",
+        "connection-error",
+        "blank-answer",
+        "non-utf8-body",
+    ],
 )
 def test_error_messages_never_carry_secrets_bodies_headers_or_url_credentials(
     monkeypatch: pytest.MonkeyPatch, handler: Handler
@@ -446,8 +538,22 @@ def test_error_messages_never_carry_secrets_bodies_headers_or_url_credentials(
 
 @pytest.mark.parametrize(
     "handler",
-    [leaky_status(401), leaky_status(403), leaky_connection_error],
-    ids=["auth-error", "permission-error", "connection-error"],
+    [
+        leaky_status(401),
+        leaky_status(403),
+        leaky_status(404),
+        leaky_status(429),
+        leaky_status(503),
+        leaky_connection_error,
+    ],
+    ids=[
+        "auth-error",
+        "permission-error",
+        "not-found",
+        "rate-limit",
+        "unavailable",
+        "connection-error",
+    ],
 )
 def test_endpoint_is_shown_by_scheme_host_and_port_only(
     monkeypatch: pytest.MonkeyPatch, handler: Handler

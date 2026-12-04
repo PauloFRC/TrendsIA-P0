@@ -10,7 +10,7 @@ from typing import NoReturn
 from diff_analyzer.config import Settings, load_settings
 from diff_analyzer.diff_source import Commit, GitMode, Range, Staged, WorkingTree
 from diff_analyzer.errors import DiffAnalyzerError
-from diff_analyzer.llm_client import LLMClient, OpenAIClient
+from diff_analyzer.llm_client import LLMClient, LLMResponse, OpenAIClient
 from diff_analyzer.prompt import DefaultPrompt, InlinePrompt, PromptFile, PromptSource
 from diff_analyzer.service import AnalysisRequest, analyze
 
@@ -68,9 +68,17 @@ def main(argv: list[str] | None = None, *, client_factory: ClientFactory = OpenA
     except DiffAnalyzerError as exc:
         sys.stderr.write(f"Erro: {exc}\n")
         return exc.exit_code
+    _print_answer(response)
+    return 0
+
+
+def _print_answer(response: LLMResponse) -> None:
     text = response.text
     sys.stdout.write(text if text.endswith("\n") else f"{text}\n")
-    return 0
+    if response.truncated:
+        # Keep the warning after the answer.
+        sys.stdout.flush()
+        sys.stderr.write("Aviso: a resposta foi cortada pelo limite de tokens.\n")
 
 
 def _build_parser() -> argparse.ArgumentParser:
