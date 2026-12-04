@@ -1,10 +1,12 @@
 """Tests for the command line: arguments, stdout/stderr split and exit codes."""
 
 import io
+import logging
 import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import httpx2
@@ -607,6 +609,24 @@ def test_verbose_domain_error_never_prints_the_cause_or_context(
     assert "During handling" not in err
 
 
+def test_verbose_domain_error_shows_only_the_frames(
+    diff_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # traceback.format_exception() would add the exception line and its notes.
+    error = InputError("O diff está vazio.")
+    error.add_note(f"note {SENTINEL}")
+
+    code = run(["--verbose", str(diff_file)], FakeLLMClient(error))
+
+    out, err = capsys.readouterr()
+    assert code == InputError.exit_code
+    assert out == ""
+    assert "Traceback (most recent call last)" in err
+    assert err.endswith(f"Erro: {error}\n")
+    assert f"InputError: {error}" not in err
+    assert f"note {SENTINEL}" not in out + err
+
+
 @pytest.mark.parametrize("verbose", [False, True], ids=["default", "verbose"])
 def test_keyboard_interrupt_exits_130_with_one_line_and_no_traceback(
     diff_file: Path, capsys: pytest.CaptureFixture[str], verbose: bool
@@ -729,3 +749,151 @@ def test_debug_logs_do_not_leak_between_calls(
     assert verbose_err.count("debug: config:") == 2
     assert out == "Ok.\n"
     assert "debug:" not in err
+
+
+@pytest.mark.parametrize("verbose", [False, True], ids=["default", "verbose"])
+def test_sdk_and_http_loggers_stay_silent_during_main(
+    diff_file: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    verbose: bool,
+) -> None:
+    # With it set, pydantic-settings logs the raw .env values, key included.
+    monkeypatch.setenv("PYDANTIC_SETTINGS_DEBUG", "1")
+    Path(".env").write_text(
+        "LLM_MODEL=modelo:teste\n"
+        "LLM_AUTH=required\n"
+        f"LLM_API_KEY={SENTINEL}\n"
+        f"LLM_BASE_URL=http://user:{SENTINEL}@llm.test:8000/v1?token={SENTINEL}\n",
+        encoding="utf-8",
+    )
+
+    def handler(_: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(401, json={"error": SENTINEL}, headers={"x-request-id": SENTINEL})
+
+    def factory(settings: Settings, *, on_retry: OnRetry | None = None) -> OpenAIClient:
+        transport = httpx2.MockTransport(handler)
+        return OpenAIClient(
+            settings,
+            http_client=openai.DefaultHttpxClient(transport=transport),
+            on_retry=on_retry,
+        )
+
+    records: list[logging.LogRecord] = []
+
+    class _Collect(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    # Mirror what openai's setup_logging() leaves behind: a root handler, DEBUG loggers.
+    root = logging.getLogger()
+    openai_logger = logging.getLogger("openai")
+    http_logger = logging.getLogger("httpx2")
+    collector = _Collect()
+    root_handlers, root_level = list(root.handlers), root.level
+    openai_level, http_level = openai_logger.level, http_logger.level
+    try:
+        root.addHandler(collector)
+        root.setLevel(logging.DEBUG)
+        openai_logger.setLevel(logging.DEBUG)
+        http_logger.setLevel(logging.DEBUG)
+
+        argv = [*(["--verbose"] if verbose else []), str(diff_file)]
+        code = main(argv, client_factory=factory)
+
+        out, err = capsys.readouterr()
+        assert code == LLMAuthenticationError.exit_code
+        assert SENTINEL not in out + err
+        assert not [
+            record
+            for record in records
+            if record.name.startswith(("httpx2", "httpcore2", "openai", "pydantic_settings"))
+        ]
+        assert root.handlers == [*root_handlers, collector]
+        assert root.level == logging.DEBUG
+        assert openai_logger.level == logging.DEBUG
+        assert http_logger.level == logging.DEBUG
+    finally:
+        root.removeHandler(collector)
+        root.handlers = root_handlers
+        root.setLevel(root_level)
+        openai_logger.setLevel(openai_level)
+        http_logger.setLevel(http_level)
+
+
+# Needs OPENAI_LOG set before openai is imported, so it runs in a subprocess.
+_SUBPROCESS_SCRIPT = f"""
+import sys
+
+import httpx2
+import openai
+
+from diff_analyzer.cli import main
+from diff_analyzer.llm_client import OpenAIClient
+
+SENTINEL = {SENTINEL!r}
+
+
+def handler(request):
+    return httpx2.Response(401, json=SENTINEL, headers=[("x-request-id", SENTINEL)])
+
+
+def factory(settings, *, on_retry=None):
+    transport = httpx2.MockTransport(handler)
+    return OpenAIClient(
+        settings, http_client=openai.DefaultHttpxClient(transport=transport), on_retry=on_retry
+    )
+
+
+raise SystemExit(main(sys.argv[1:], client_factory=factory))
+"""
+
+AUTH_REJECTED = (
+    "Erro: O LLM em http://llm.test:8000 recusou a credencial (HTTP 401). "
+    "Confira LLM_API_KEY no .env."
+)
+
+
+@pytest.mark.parametrize("verbose", [False, True], ids=["default", "verbose"])
+def test_openai_log_env_never_writes_sdk_debug_lines(tmp_path: Path, verbose: bool) -> None:
+    (tmp_path / ".env").write_text(
+        "LLM_MODEL=modelo:teste\n"
+        "LLM_AUTH=required\n"
+        f"LLM_API_KEY={SENTINEL}\n"
+        "LLM_BASE_URL=http://llm.test:8000/v1\n",
+        encoding="utf-8",
+    )
+    argv = [
+        sys.executable,
+        "-c",
+        _SUBPROCESS_SCRIPT,
+        *(["--verbose"] if verbose else []),
+        str(fixture_path("valid")),
+    ]
+    # Keep the developer's shell out of it, apart from the variables under test.
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.startswith(("OPENAI_", "LLM_", "PYDANTIC_SETTINGS_"))
+    }
+    env.update(OPENAI_LOG="debug", PYDANTIC_SETTINGS_DEBUG="1", PYTHONUTF8="1")
+    result = subprocess.run(  # noqa: S603
+        argv, cwd=tmp_path, env=env, capture_output=True, text=True, encoding="utf-8", check=False
+    )
+
+    lines = result.stderr.splitlines()
+    assert result.returncode == LLMAuthenticationError.exit_code
+    assert result.stdout == ""
+    assert lines[-1] == AUTH_REJECTED
+    assert SENTINEL not in result.stderr
+    # Frames and debug lines hold paths, so match the SDK's own log format only.
+    for text in (" - openai", " - httpx", " - httpcore", " - pydantic_settings", " - DEBUG]"):
+        assert text not in result.stderr
+    assert not [line for line in lines if line.startswith("[")]
+    if verbose:
+        header = "Traceback (most recent call last):"
+        assert header in lines
+        before_frames = lines[: lines.index(header)]
+        assert before_frames and all(line.startswith("debug: ") for line in before_frames)
+    else:
+        assert lines == [AUTH_REJECTED]

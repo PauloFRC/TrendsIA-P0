@@ -69,14 +69,14 @@ def main(argv: list[str] | None = None, *, client_factory: ClientFactory = OpenA
         except SystemExit as exc:
             return int(exc.code or 0)
         verbose = args.verbose
-        with _debug_logs(verbose):
+        with _quiet_logs(verbose):
             return _run(args, client_factory)
     except KeyboardInterrupt:
         sys.stderr.write("Interrompido pelo usuário.\n")
         return 130
     except DiffAnalyzerError as exc:
         if verbose:
-            _write_traceback(exc)
+            _write_frames(exc)
         sys.stderr.write(f"Erro: {exc}\n")
         return exc.exit_code
     except Exception as exc:
@@ -105,28 +105,33 @@ def _run(args: argparse.Namespace, client_factory: ClientFactory) -> int:
 
 
 @contextmanager
-def _debug_logs(enabled: bool) -> Iterator[None]:
-    if not enabled:
-        yield
-        return
-    logger = logging.getLogger(_PACKAGE_LOGGER)
+def _quiet_logs(verbose: bool) -> Iterator[None]:
+    # Third-party loggers must stay off stderr.
+    root = logging.getLogger()
+    sdk = logging.getLogger("openai")
+    package = logging.getLogger(_PACKAGE_LOGGER)
+    handlers, root_level = list(root.handlers), root.level
+    sdk_level = sdk.level
+    package_level, package_propagate = package.level, package.propagate
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(logging.Formatter("debug: %(message)s"))
-    level, propagate = logger.level, logger.propagate
     try:
-        logger.addHandler(handler)
-        logger.setLevel(logging.DEBUG)
-        logger.propagate = False
+        root.handlers = [logging.NullHandler()]
+        root.setLevel(logging.CRITICAL + 1)
+        sdk.setLevel(logging.CRITICAL + 1)
+        if verbose:
+            package.addHandler(handler)
+            package.setLevel(logging.DEBUG)
+            package.propagate = False
         yield
     finally:
-        logger.removeHandler(handler)
+        package.removeHandler(handler)
         handler.close()
-        logger.setLevel(level)
-        logger.propagate = propagate
-
-
-def _write_traceback(exc: BaseException) -> None:
-    sys.stderr.write("".join(traceback.format_exception(exc, chain=False)))
+        package.setLevel(package_level)
+        package.propagate = package_propagate
+        sdk.setLevel(sdk_level)
+        root.setLevel(root_level)
+        root.handlers = handlers
 
 
 def _write_frames(exc: BaseException) -> None:
