@@ -69,12 +69,16 @@ def main(argv: list[str] | None = None, *, client_factory: ClientFactory = OpenA
                 "Aviso: a verificação do certificado TLS está desligada (LLM_TLS_VERIFY=false).\n"
             )
         client = client_factory(settings, on_retry=_warn_retry)
-        response = analyze(request, client)
+        response = analyze(request, client, on_encoding_replacement=_warn_encoding)
     except DiffAnalyzerError as exc:
         sys.stderr.write(f"Erro: {exc}\n")
         return exc.exit_code
     _print_answer(response)
     return 0
+
+
+def _warn_encoding() -> None:
+    sys.stderr.write("Aviso: o diff contém bytes inválidos em UTF-8 que foram substituídos.\n")
 
 
 def _warn_retry(event: RetryEvent) -> None:

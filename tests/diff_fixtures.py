@@ -11,7 +11,15 @@ FixtureName = Literal[
     "whitespace",
     "malformed",
     "binary",
+    "binary_new",
+    "binary_deleted",
+    "binary_renamed",
+    "binary_delta",
+    "binary_crlf",
+    "format_patch",
+    "literal_binary_marker",
     "non_utf8",
+    "non_utf8_valid",
     "fake_secret",
 ]
 
@@ -21,7 +29,15 @@ FIXTURE_NAMES: Final[tuple[FixtureName, ...]] = (
     "whitespace",
     "malformed",
     "binary",
+    "binary_new",
+    "binary_deleted",
+    "binary_renamed",
+    "binary_delta",
+    "binary_crlf",
+    "format_patch",
+    "literal_binary_marker",
     "non_utf8",
+    "non_utf8_valid",
     "fake_secret",
 )
 
@@ -36,6 +52,6 @@ def fixture_bytes(name: FixtureName) -> bytes:
     return fixture_path(name).read_bytes()
 
 
-def fixture_text(name: FixtureName) -> str:
+def fixture_text(name: FixtureName, *, errors: str = "strict") -> str:
     """Read and return the UTF-8 decoded text of the named diff fixture."""
-    return fixture_path(name).read_text(encoding="utf-8")
+    return fixture_bytes(name).decode("utf-8", errors=errors)

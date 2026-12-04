@@ -22,6 +22,8 @@
 
 - Prefer test-driven development: write the failing test first, then the code. This is the default for bug fixes and changes to existing behaviour. For a brand-new feature whose shape is still unclear, tests may follow the code in the same commit.
 - Unit tests never call a real LLM. Use a fake client, or `httpx2.MockTransport` for HTTP-level cases (`respx` does not intercept `openai` 3.x). Tests that need a real LLM are marked `live` and are excluded by default.
+- Keep tests reusable: store non-small sample diffs in `tests/fixtures/` and load them through `tests/diff_fixtures.py`.
+- Prefer keeping setup, fakes, or other test utilities under `tests/`. Prefer keeping the tests minimal and readable.
 
 ## Code style
 

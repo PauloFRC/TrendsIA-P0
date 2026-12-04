@@ -111,6 +111,54 @@ def test_invalid_utf8_is_replaced() -> None:
     assert read_diff(str(fixture_path("non_utf8"))) == "+caf\ufffd\n"
 
 
+def test_invalid_utf8_file_invokes_encoding_replacement_callback_once() -> None:
+    calls: list[None] = []
+
+    diff = read_diff(
+        str(fixture_path("non_utf8")),
+        on_encoding_replacement=lambda: calls.append(None),
+    )
+
+    assert diff == "+caf\ufffd\n"
+    assert len(calls) == 1
+
+
+def test_multiple_invalid_utf8_sequences_invoke_callback_once() -> None:
+    calls: list[None] = []
+
+    diff = read_diff(
+        str(fixture_path("non_utf8_valid")),
+        on_encoding_replacement=lambda: calls.append(None),
+    )
+
+    assert diff == fixture_text("non_utf8_valid", errors="replace")
+    assert diff.count("\ufffd") >= 2
+    assert len(calls) == 1
+
+
+def test_valid_utf8_with_literal_replacement_char_does_not_invoke_callback(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "literal-fffd.diff"
+    path.write_bytes(b"+literal \xef\xbf\xbd char\n")
+    calls: list[None] = []
+
+    diff = read_diff(str(path), on_encoding_replacement=lambda: calls.append(None))
+
+    assert diff == "+literal \ufffd char\n"
+    assert calls == []
+
+
+def test_git_repo_with_non_utf8_content_invokes_callback_once(repo: Path) -> None:
+    (repo / "a.txt").write_bytes(b"caf\xe9\n")
+    calls: list[None] = []
+
+    diff = read_diff(str(repo), on_encoding_replacement=lambda: calls.append(None))
+
+    assert "+caf\ufffd\n" in diff
+    assert len(calls) == 1
+
+
 def test_missing_file_is_an_input_error(tmp_path: Path) -> None:
     missing = tmp_path / "missing.diff"
 
@@ -633,12 +681,7 @@ def test_range_without_dots_is_rejected() -> None:
         fixture_text("binary"),
         fixture_text("fake_secret"),
         "--- a.txt\n+++ b.txt\n@@ -1 +1 @@\n-old\n+new\n",
-        (
-            "From 1234567 Mon Sep 17 00:00:00 2001\n"
-            "Subject: [PATCH] change\n\n"
-            "diff --git a/a.txt b/a.txt\n"
-            "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n"
-        ),
+        fixture_text("format_patch"),
     ],
     ids=["valid", "binary", "fake-secret", "plain-unified", "format-patch"],
 )
@@ -691,3 +734,74 @@ def test_validate_diff_rejects_non_diff_and_corrupted_input(text: str) -> None:
     assert "git" in err.message.lower()
     assert "SECRET_SENTINEL_12345" not in err.message
     assert "UnidiffParseError" not in traceback_text(err)
+
+
+def test_validate_diff_strips_git_binary_patch_and_preserves_text_hunks() -> None:
+    stripped = validate_diff(fixture_text("binary"))
+
+    assert "Binary files a/app/icon.bin and b/app/icon.bin differ" in stripped
+    assert "app/info.txt" in stripped
+    assert "-version=1" in stripped
+    assert "+version=2" in stripped
+    for removed in ("GIT binary patch", "literal 13", "UcmeAS@", "TcmeAS@"):
+        assert removed not in stripped
+
+
+@pytest.mark.parametrize(
+    ("diff", "expected_line", "payload_token"),
+    [
+        (
+            fixture_text("binary_new"),
+            "Binary files /dev/null and b/assets/new.bin differ",
+            "LcmZQzU|<0R002M$",
+        ),
+        (
+            fixture_text("binary_deleted"),
+            "Binary files a/assets/old.bin and /dev/null differ",
+            "HcmV?d00001",
+        ),
+        (
+            fixture_text("binary_renamed"),
+            "Binary files a/old.bin and b/new.bin differ",
+            "LcmZQzU|<0R002M$",
+        ),
+        (
+            fixture_text("binary_delta"),
+            "Binary files a/data.bin and b/data.bin differ",
+            "RcmZQzU|<0R002M$0000000000",
+        ),
+        (
+            fixture_text("binary_crlf"),
+            "Binary files a/win.bin and b/win.bin differ",
+            "LcmZQzU|<0R002M$",
+        ),
+    ],
+    ids=["new", "deleted", "renamed", "delta", "crlf"],
+)
+def test_validate_diff_strips_git_binary_patch_variants(
+    diff: str, expected_line: str, payload_token: str
+) -> None:
+    stripped = validate_diff(diff)
+
+    assert expected_line in stripped.splitlines()
+    assert f"{expected_line}\n" in stripped
+    assert "GIT binary patch" not in stripped
+    assert payload_token not in stripped
+
+
+@pytest.mark.parametrize(
+    "diff",
+    [
+        fixture_text("valid"),
+        (
+            "diff --git a/img.bin b/img.bin\n"
+            "index 1111111..2222222 100644\n"
+            "Binary files a/img.bin and b/img.bin differ\n"
+        ),
+        fixture_text("format_patch"),
+        fixture_text("literal_binary_marker"),
+    ],
+    ids=["valid", "binary-summary", "format-patch", "added-git-binary-patch-line"],
+)
+def test_validate_diff_returns_diff_unchanged_without_binary_patch(diff: str) -> None:
+    assert validate_diff(diff) == diff

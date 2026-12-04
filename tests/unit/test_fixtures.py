@@ -63,7 +63,39 @@ def test_non_utf8_fixture_has_invalid_utf8_bytes() -> None:
     assert len(raw) > 0
     with pytest.raises(UnicodeDecodeError):
         raw.decode("utf-8")
-    assert "\ufffd" in raw.decode("utf-8", errors="replace")
+    assert "\ufffd" in fixture_text("non_utf8", errors="replace")
+
+
+def test_non_utf8_valid_fixture_is_a_valid_diff_with_multiple_invalid_utf8_bytes() -> None:
+    raw = fixture_bytes("non_utf8_valid")
+
+    with pytest.raises(UnicodeDecodeError):
+        raw.decode("utf-8")
+    replaced = fixture_text("non_utf8_valid", errors="replace")
+    assert replaced.count("\ufffd") >= 2
+    assert len(PatchSet(replaced)) == 1
+
+
+def test_binary_variant_fixtures_contain_git_binary_patch_markers() -> None:
+    for name in ("binary_new", "binary_deleted", "binary_renamed", "binary_delta", "binary_crlf"):
+        text = fixture_text(name)
+        assert "GIT binary patch" in text
+        patch = PatchSet(text.replace("\r\n", "\n"))
+        assert len(patch) == 1
+        assert patch[0].is_binary_file
+    assert b"\r\n" in fixture_bytes("binary_crlf")
+
+
+def test_format_patch_and_literal_binary_marker_fixtures_are_valid_text_diffs() -> None:
+    format_patch = fixture_text("format_patch")
+    assert format_patch.startswith("From ")
+    assert len(PatchSet(format_patch)) == 1
+
+    literal_marker = fixture_text("literal_binary_marker")
+    patch = PatchSet(literal_marker)
+    assert len(patch) == 1
+    assert not patch[0].is_binary_file
+    assert "+GIT binary patch" in literal_marker
 
 
 def test_fake_secret_fixture_is_a_valid_diff_with_synthetic_assignments() -> None:

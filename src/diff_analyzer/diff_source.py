@@ -3,11 +3,12 @@
 import os
 import shutil
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from unidiff.errors import UnidiffParseError
-from unidiff.patch import PatchSet
+from unidiff.patch import PatchedFile, PatchSet
 
 from diff_analyzer.errors import ConfigurationError, ErrorCode, InputError
 
@@ -99,15 +100,21 @@ class Range:
 
 
 GitMode = WorkingTree | Staged | Commit | Range
+OnEncodingReplacement = Callable[[], None]
 _DEFAULT_MODE = WorkingTree()
 _INVALID_DIFF_MESSAGE = "O conteúdo não é um diff unificado. Use um .diff ou repositório git."
 
 
-def read_diff(source: str, mode: GitMode = _DEFAULT_MODE) -> str:
+def read_diff(
+    source: str,
+    mode: GitMode = _DEFAULT_MODE,
+    *,
+    on_encoding_replacement: OnEncodingReplacement | None = None,
+) -> str:
     """Return the diff text from `source`: a directory (git repository) or a file."""
     path = Path(source)
     if path.is_dir():
-        return _read_git(path, mode)
+        return _read_git(path, mode, on_encoding_replacement)
     if not isinstance(mode, WorkingTree):
         if not path.exists():
             raise InputError(f"Repositório não encontrado: {path}", code=ErrorCode.DIFF_NOT_FOUND)
@@ -115,17 +122,45 @@ def read_diff(source: str, mode: GitMode = _DEFAULT_MODE) -> str:
             "--staged, --commit e --range só valem quando SOURCE é um repositório git.",
             code=ErrorCode.GIT_MODE_REQUIRES_REPO,
         )
-    return _read_file(path).decode("utf-8", errors="replace")
+    return _decode_diff(_read_file(path), on_encoding_replacement)
 
 
-def validate_diff(diff: str) -> None:
-    """Reject content that `unidiff` cannot parse."""
+def validate_diff(diff: str) -> str:
+    """Reject content that `unidiff` cannot parse and strip `GIT binary patch` payloads."""
     try:
-        patch = PatchSet(diff)
+        # Normalize CRLF so unidiff recognises `GIT binary patch` headers on Windows diffs.
+        patch = PatchSet(diff.replace("\r\n", "\n"))
     except UnidiffParseError:
         raise InputError(_INVALID_DIFF_MESSAGE, code=ErrorCode.INVALID_DIFF_FORMAT) from None
     if not patch:
         raise InputError(_INVALID_DIFF_MESSAGE, code=ErrorCode.INVALID_DIFF_FORMAT)
+    return _strip_binary_patches(diff, patch)
+
+
+def _decode_diff(raw: bytes, on_encoding_replacement: OnEncodingReplacement | None) -> str:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        if on_encoding_replacement is not None:
+            on_encoding_replacement()
+        return raw.decode("utf-8", errors="replace")
+
+
+def _has_binary_payload(patched: PatchedFile) -> bool:
+    return patched.is_binary_file and not any(
+        line.startswith("Binary files ") for line in (patched.patch_info or ())
+    )
+
+
+def _strip_binary_patches(diff: str, patch: PatchSet) -> str:
+    if not any(_has_binary_payload(patched) for patched in patch):
+        return diff
+    return "".join(
+        f"{patched}Binary files {patched.source_file} and {patched.target_file} differ\n"
+        if _has_binary_payload(patched)
+        else str(patched)
+        for patched in patch
+    )
 
 
 def _check_ref(ref: str, flag: str) -> None:
@@ -162,7 +197,9 @@ def _git_args(mode: GitMode) -> list[str]:
             return ["diff", *_DIFF_FLAGS, spec, "--"]
 
 
-def _read_git(repo: Path, mode: GitMode) -> str:
+def _read_git(
+    repo: Path, mode: GitMode, on_encoding_replacement: OnEncodingReplacement | None = None
+) -> str:
     git = shutil.which("git")
     if git is None:
         raise ConfigurationError(
@@ -176,7 +213,7 @@ def _read_git(repo: Path, mode: GitMode) -> str:
         args.insert(0, f"--work-tree={repo}")
     result = _run_git(git, repo, [*_filter_overrides(git, repo), *args])
     if result.returncode == 0:
-        return result.stdout.decode("utf-8", errors="replace")
+        return _decode_diff(result.stdout, on_encoding_replacement)
     if isinstance(mode, WorkingTree) and _has_no_commits(git, repo):
         raise InputError(
             f"O repositório {repo} ainda não tem commits; use --staged.",

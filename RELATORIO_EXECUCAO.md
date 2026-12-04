@@ -49,6 +49,8 @@ Não iniciado. Planejado: bloqueio de segredos no diff, proteção contra injeç
 | Testes HTTP no nível do SDK: transporte `httpx2.MockTransport` injetado com `openai.DefaultHttpxClient(transport=...)` | `respx` | O SDK `openai` 3.x usa `httpx2` e o `respx` intercepta apenas o `httpx` clássico: interceptou 0 requisições do SDK quando testado. |
 | Timeouts e retries: `LLM_TIMEOUT_CONNECT` e `LLM_TIMEOUT_READ`. No máximo 2 novas tentativas com espera de 1 s e depois 2 s |
 | Validação de formato do diff | Rejeita diffs sem hunks ou linhas antes do primeiro cabeçalho | Rejeita texto comum e hunks corrompidos |
+| Remoção de payloads binários |  | Evita enviar conteúdo binário ao LLM. |
+| Entrada não UTF-8 com substituição | Rejeitar entrada não UTF-8 | Permite analisar diffs com bytes inválidos. |
 
 ## Testes e resultados
 

@@ -500,3 +500,53 @@ def test_empty_answer_exits_7_with_nothing_on_stdout(
     assert out == ""
     assert err.startswith("Erro: ")
     assert "modelo:teste" in err
+
+
+def test_binary_diff_strips_patch_payload_and_warns_nothing(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    client = FakeLLMClient(LLMResponse("Alterado.", "stop"))
+
+    code = run([str(fixture_path("binary"))], client)
+
+    assert code == 0
+    assert capsys.readouterr() == ("Alterado.\n", "")
+    message = str(user_message(client))
+    assert "Binary files a/app/icon.bin and b/app/icon.bin differ" in message
+    assert "+version=2" in message
+    assert "GIT binary patch" not in message
+    assert "UcmeAS@" not in message
+    assert "TcmeAS@" not in message
+
+
+def test_non_utf8_valid_diff_warns_once_on_stderr_and_sends_replaced_diff(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    client = FakeLLMClient(LLMResponse("Ok.", "stop"))
+
+    code = run([str(fixture_path("non_utf8_valid"))], client)
+
+    out, err = capsys.readouterr()
+    assert code == 0
+    assert out == "Ok.\n"
+    lines = err.splitlines()
+    assert len(lines) == 1
+    assert lines[0].startswith("Aviso: ")
+    assert "UTF-8" in lines[0]
+    expected_diff = fixture_text("non_utf8_valid", errors="replace")
+    assert user_message(client) == f"<diff>\n{expected_diff}</diff>"
+
+
+def test_invalid_non_utf8_diff_exits_3_without_warning_or_calling_the_llm(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    client = FakeLLMClient()
+
+    code = run([str(fixture_path("non_utf8"))], client)
+
+    out, err = capsys.readouterr()
+    assert code == InputError.exit_code
+    assert out == ""
+    assert err.startswith("Erro:")
+    assert "Aviso:" not in err
+    assert client.calls == []
