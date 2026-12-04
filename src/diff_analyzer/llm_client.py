@@ -167,8 +167,14 @@ def _request_error(
             f"({type(exc).__name__}). Verifique se o servidor está rodando."
         )
     if isinstance(exc, (openai.AuthenticationError, openai.PermissionDeniedError)):
+        if settings.auth == "none":
+            return LLMAuthenticationError(
+                f"O LLM em {url} exige autenticação (HTTP {exc.status_code}). "
+                "Defina LLM_AUTH=required e LLM_API_KEY no .env."
+            )
         return LLMAuthenticationError(
-            f"O LLM em {url} recusou a credencial (HTTP {exc.status_code}, {type(exc).__name__})."
+            f"O LLM em {url} recusou a credencial (HTTP {exc.status_code}). "
+            "Confira LLM_API_KEY no .env."
         )
     if isinstance(exc, openai.BadRequestError):
         return _bad_request_error(settings.model, exc)

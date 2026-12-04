@@ -373,6 +373,49 @@ def test_invalid_env_exits_4_before_the_diff_is_read(
     assert built == []
 
 
+def test_missing_env_exits_4_and_points_to_env_example(
+    diff_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    Path(".env").unlink()
+    built: list[Settings] = []
+
+    def factory(settings: Settings) -> FakeLLMClient:
+        built.append(settings)
+        return FakeLLMClient()
+
+    code = main([str(diff_file)], client_factory=factory)
+
+    assert code == ConfigurationError.exit_code
+    assert capsys.readouterr() == (
+        "",
+        "Erro: Arquivo .env não encontrado no diretório atual. "
+        "Copie .env.example para .env e preencha as configurações de acesso.\n",
+    )
+    assert built == []
+
+
+def test_auth_error_in_none_mode_exits_5_with_llm_auth_hint(
+    diff_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    Path(".env").write_text(
+        "LLM_MODEL=modelo:teste\nLLM_AUTH=none\nLLM_BASE_URL=http://llm.test:8000/v1\n",
+        encoding="utf-8",
+    )
+
+    def factory(settings: Settings) -> OpenAIClient:
+        transport = httpx2.MockTransport(lambda _: httpx2.Response(401, json={"error": "denied"}))
+        return OpenAIClient(settings, http_client=openai.DefaultHttpxClient(transport=transport))
+
+    code = main([str(diff_file)], client_factory=factory)
+
+    assert code == LLMAuthenticationError.exit_code
+    assert capsys.readouterr() == (
+        "",
+        "Erro: O LLM em http://llm.test:8000 exige autenticação (HTTP 401). "
+        "Defina LLM_AUTH=required e LLM_API_KEY no .env.\n",
+    )
+
+
 def env_from_example(*, auth: str) -> None:
     text = ENV_EXAMPLE.read_text(encoding="utf-8")
     text = text.replace("LLM_MODEL=\n", "LLM_MODEL=modelo:teste\n")

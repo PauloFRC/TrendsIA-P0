@@ -589,20 +589,53 @@ def test_rejected_parameter_outside_the_sent_names_keeps_the_generic_error(
     assert SENTINEL not in message
 
 
-@pytest.mark.parametrize(
-    ("status", "sdk_error"),
-    [(401, "AuthenticationError"), (403, "PermissionDeniedError")],
-)
-def test_rejected_credentials_are_an_authentication_error(status: int, sdk_error: str) -> None:
-    settings = Settings(model="modelo:3b", auth="none")
-    client = client_for(settings, lambda _: httpx2.Response(status, json={"error": "denied"}))
+@pytest.mark.parametrize("status", [401, 403])
+def test_rejected_credentials_are_an_authentication_error(status: int) -> None:
+    settings = Settings(
+        base_url="http://llm.test:8000/v1",
+        model="modelo:3b",
+        auth="required",
+        api_key=SecretStr(SENTINEL),
+    )
+    client = client_for(
+        settings, lambda _: httpx2.Response(status, json={"error": f"denied {SENTINEL}"})
+    )
 
     with pytest.raises(LLMAuthenticationError) as excinfo:
         client.complete(MESSAGES)
 
-    message = str(excinfo.value)
-    assert str(status) in message
-    assert sdk_error in message
+    assert str(excinfo.value) == (
+        f"O LLM em http://llm.test:8000 recusou a credencial (HTTP {status}). "
+        "Confira LLM_API_KEY no .env."
+    )
+    assert excinfo.value.exit_code == 5
+    assert SENTINEL not in str(excinfo.value)
+    assert excinfo.value.__cause__ is None
+    assert excinfo.value.__suppress_context__
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_auth_error_in_none_mode_hints_to_set_llm_auth_required(status: int) -> None:
+    settings = Settings(
+        base_url="http://llm.test:8000/v1",
+        model="modelo:3b",
+        auth="none",
+        api_key=SecretStr(SENTINEL),
+    )
+    client = client_for(
+        settings, lambda _: httpx2.Response(status, json={"error": f"denied {SENTINEL}"})
+    )
+
+    with pytest.raises(LLMAuthenticationError) as excinfo:
+        client.complete(MESSAGES)
+
+    assert str(excinfo.value) == (
+        f"O LLM em http://llm.test:8000 exige autenticação (HTTP {status}). "
+        "Defina LLM_AUTH=required e LLM_API_KEY no .env."
+    )
+    assert excinfo.value.exit_code == 5
+    assert SENTINEL not in str(excinfo.value)
+    assert excinfo.value.__cause__ is None
     assert excinfo.value.__suppress_context__
 
 

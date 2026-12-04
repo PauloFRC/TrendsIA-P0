@@ -246,3 +246,25 @@ def test_unreadable_env_file_is_rejected() -> None:
         load_settings()
 
     assert ".env" in str(excinfo.value)
+
+
+def test_missing_env_file_explains_how_to_create_it() -> None:
+    with pytest.raises(ConfigurationError) as excinfo:
+        load_settings()
+
+    assert str(excinfo.value) == (
+        "Arquivo .env não encontrado no diretório atual. "
+        "Copie .env.example para .env e preencha as configurações de acesso."
+    )
+
+
+def test_env_directory_is_rejected_as_missing_env_file() -> None:
+    Path(".env").mkdir()
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        load_settings()
+
+    assert str(excinfo.value) == (
+        "Arquivo .env não encontrado no diretório atual. "
+        "Copie .env.example para .env e preencha as configurações de acesso."
+    )

@@ -120,6 +120,11 @@ class Settings(BaseSettings):
 
 def load_settings() -> Settings:
     """Read `.env` from the current directory over the code defaults."""
+    if not Path(".env").is_file():
+        raise ConfigurationError(
+            "Arquivo .env não encontrado no diretório atual. "
+            "Copie .env.example para .env e preencha as configurações de acesso."
+        )
     try:
         return Settings()
     except ValidationError as exc:
