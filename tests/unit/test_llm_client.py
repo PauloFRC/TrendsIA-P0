@@ -92,9 +92,10 @@ def test_tls_verification_rejects_untrusted_mismatched_certificate_by_default(
     mismatched_https_endpoint: str,
 ) -> None:
     settings = Settings(base_url=mismatched_https_endpoint, model="m", auth="none")
+    client = OpenAIClient(settings, sleep=_ignore_delay)
 
     with pytest.raises(LLMUnreachableError):
-        OpenAIClient(settings).complete(MESSAGES)
+        client.complete(MESSAGES)
 
 
 def test_tls_verification_can_be_disabled_for_untrusted_mismatched_certificate(
@@ -107,10 +108,55 @@ def test_tls_verification_can_be_disabled_for_untrusted_mismatched_certificate(
     assert OpenAIClient(settings).complete(MESSAGES) == LLMResponse("Análise.", "stop")
 
 
-def client_for(settings: Settings, handler: Handler) -> LLMClient:
+def _ignore_delay(_: float) -> None:
+    # Tests must never wait for the retry backoff.
+    pass
+
+
+def client_for(
+    settings: Settings,
+    handler: Handler,
+    sleep: Callable[[float], None] = _ignore_delay,
+) -> LLMClient:
     # Typed as the protocol so mypy checks that OpenAIClient still implements it.
     transport = httpx2.MockTransport(handler)
-    return OpenAIClient(settings, http_client=openai.DefaultHttpxClient(transport=transport))
+    return OpenAIClient(
+        settings,
+        http_client=openai.DefaultHttpxClient(transport=transport),
+        sleep=sleep,
+    )
+
+
+def test_configured_timeouts_and_no_sdk_retries_reach_the_sdk_client() -> None:
+    settings = Settings(
+        base_url="http://llm.test/v1",
+        model="modelo:3b",
+        auth="none",
+        timeout_connect=3.5,
+        timeout_read=42.0,
+    )
+    requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return completion()
+
+    client = OpenAIClient(
+        settings,
+        http_client=openai.DefaultHttpxClient(transport=httpx2.MockTransport(handler)),
+        sleep=_ignore_delay,
+    )
+    client.complete(MESSAGES)
+
+    assert client._sdk.timeout == httpx2.Timeout(42.0, connect=3.5)
+    assert client._sdk.max_retries == 0
+    # The SDK puts its timeout on every request it sends.
+    assert requests[0].extensions["timeout"] == {
+        "connect": 3.5,
+        "read": 42.0,
+        "write": 42.0,
+        "pool": 42.0,
+    }
 
 
 def test_request_carries_model_messages_and_sampling_settings() -> None:
@@ -243,31 +289,62 @@ def test_required_auth_without_a_key_is_a_configuration_error_before_any_request
     assert requests == []
 
 
-def test_connection_failure_is_an_unreachable_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The SDK retries connection errors; skip its backoff sleeps.
-    monkeypatch.setattr("time.sleep", lambda _: None)
+def test_connection_failure_is_retried_twice_then_unreachable(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    requests: list[httpx2.Request] = []
+    sleeps: list[float] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
         raise httpx2.ConnectError("connection refused", request=request)
 
     settings = Settings(model="modelo:3b", auth="none")
     with pytest.raises(LLMUnreachableError) as excinfo:
-        client_for(settings, handler).complete(MESSAGES)
+        client_for(settings, handler, sleeps.append).complete(MESSAGES)
 
+    assert len(requests) == 3
+    assert sleeps == [1, 2]
     message = str(excinfo.value)
     assert "APIConnectionError" in message
+    assert "Verifique se o servidor está rodando" in message
     assert excinfo.value.__cause__ is None
     assert excinfo.value.__suppress_context__
+    assert capsys.readouterr().err == (
+        "Aviso: tentativa 1 de 2 falhou (APIConnectionError); nova tentativa em 1 s.\n"
+        "Aviso: tentativa 2 de 2 falhou (APIConnectionError); nova tentativa em 2 s.\n"
+    )
 
 
-def test_timeout_is_an_unreachable_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("time.sleep", lambda _: None)
+@pytest.mark.parametrize(
+    "timeout_error", [httpx2.ReadTimeout, httpx2.ConnectTimeout], ids=["read", "connect"]
+)
+def test_timeout_is_retried_twice_then_unreachable_with_the_timeout_message(
+    timeout_error: type[httpx2.TimeoutException], capsys: pytest.CaptureFixture[str]
+) -> None:
+    requests: list[httpx2.Request] = []
+    sleeps: list[float] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
-        raise httpx2.ReadTimeout("timed out", request=request)
+        requests.append(request)
+        raise timeout_error("timed out", request=request)
 
-    with pytest.raises(LLMUnreachableError, match="APITimeoutError"):
-        client_for(Settings(model="modelo:3b", auth="none"), handler).complete(MESSAGES)
+    settings = Settings(base_url="http://llm.test:8000/v1", model="modelo:3b", auth="none")
+    with pytest.raises(LLMUnreachableError) as excinfo:
+        client_for(settings, handler, sleeps.append).complete(MESSAGES)
+
+    assert len(requests) == 3
+    assert sleeps == [1, 2]
+    assert str(excinfo.value) == (
+        "O LLM em http://llm.test:8000 não respondeu a tempo (APITimeoutError). "
+        "Aumente LLM_TIMEOUT_READ ou LLM_TIMEOUT_CONNECT no .env."
+    )
+    assert excinfo.value.exit_code == 6
+    assert "Verifique se o servidor está rodando" not in str(excinfo.value)
+    assert capsys.readouterr().err == (
+        "Aviso: tentativa 1 de 2 falhou (APITimeoutError); nova tentativa em 1 s.\n"
+        "Aviso: tentativa 2 de 2 falhou (APITimeoutError); nova tentativa em 2 s.\n"
+    )
 
 
 def test_unmapped_http_error_is_a_generic_response_error_naming_model_and_status() -> None:
@@ -301,23 +378,133 @@ def test_not_found_names_the_model_and_the_settings_to_check() -> None:
 
 
 @pytest.mark.parametrize("status", [429, 500, 502, 503])
-def test_rate_limit_or_server_error_says_the_llm_is_unavailable_and_to_retry_later(
-    monkeypatch: pytest.MonkeyPatch, status: int
+def test_rate_limit_or_server_error_is_retried_twice_then_says_the_llm_is_unavailable(
+    status: int, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # Skip the sleeps between SDK retries.
-    monkeypatch.setattr("time.sleep", lambda _: None)
+    requests: list[httpx2.Request] = []
+    sleeps: list[float] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(
+            status,
+            json={"error": "busy"},
+            headers={"Retry-After": "60", "retry-after-ms": "60000"},
+        )
+
     settings = Settings(base_url="http://llm.test:8000/v1", model="modelo:3b", auth="none")
-    client = client_for(settings, lambda _: httpx2.Response(status, json={"error": "busy"}))
+    client = client_for(settings, handler, sleeps.append)
 
     with pytest.raises(LLMResponseError) as excinfo:
         client.complete(MESSAGES)
 
+    assert len(requests) == 3
+    assert sleeps == [1, 2]
     assert str(excinfo.value) == (
         f"O LLM em http://llm.test:8000 está indisponível ou sobrecarregado para o modelo "
         f"modelo:3b (HTTP {status}). Tente novamente mais tarde."
     )
     assert excinfo.value.__cause__ is None
     assert excinfo.value.__suppress_context__
+    assert capsys.readouterr().err == (
+        f"Aviso: tentativa 1 de 2 falhou (HTTP {status}); nova tentativa em 1 s.\n"
+        f"Aviso: tentativa 2 de 2 falhou (HTTP {status}); nova tentativa em 2 s.\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "headers"),
+    [
+        (400, {}),
+        (400, {"x-should-retry": "true"}),
+        (401, {"x-should-retry": "true"}),
+        (403, {}),
+        (404, {}),
+        (408, {}),
+        (409, {"x-should-retry": "true"}),
+        (422, {}),
+    ],
+    ids=[
+        "bad-request",
+        "bad-request-should-retry",
+        "unauthorized-should-retry",
+        "forbidden",
+        "not-found",
+        "request-timeout",
+        "conflict-should-retry",
+        "unprocessable",
+    ],
+)
+def test_http_error_outside_the_retry_set_is_requested_once(
+    status: int, headers: dict[str, str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    requests: list[httpx2.Request] = []
+    sleeps: list[float] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(status, json={"error": "no"}, headers=headers)
+
+    settings = Settings(model="modelo:3b", auth="none")
+
+    with pytest.raises(DiffAnalyzerError):
+        client_for(settings, handler, sleeps.append).complete(MESSAGES)
+
+    assert len(requests) == 1
+    assert sleeps == []
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx2.Response(200, json={"choices": []}),
+        httpx2.Response(
+            200, json={"choices": [{"message": {"content": " "}, "finish_reason": "stop"}]}
+        ),
+    ],
+    ids=["unusable", "blank-answer"],
+)
+def test_a_success_answer_that_cannot_be_used_is_not_retried_even_if_asked(
+    response: httpx2.Response, capsys: pytest.CaptureFixture[str]
+) -> None:
+    requests: list[httpx2.Request] = []
+    sleeps: list[float] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        response.headers["x-should-retry"] = "true"
+        return response
+
+    settings = Settings(model="modelo:3b", auth="none")
+
+    with pytest.raises(LLMResponseError):
+        client_for(settings, handler, sleeps.append).complete(MESSAGES)
+
+    assert len(requests) == 1
+    assert sleeps == []
+    assert capsys.readouterr().err == ""
+
+
+def test_a_success_after_one_failure_returns_the_answer_and_warns_once(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    responses = [httpx2.Response(503, json={"error": "busy"}), completion()]
+    sleeps: list[float] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return responses.pop(0)
+
+    settings = Settings(model="modelo:3b", auth="none")
+    client = client_for(settings, handler, sleeps.append)
+
+    assert client.complete(MESSAGES) == LLMResponse("Análise.", "stop")
+    assert responses == []
+    assert sleeps == [1]
+    assert capsys.readouterr() == (
+        "",
+        "Aviso: tentativa 1 de 2 falhou (HTTP 503); nova tentativa em 1 s.\n",
+    )
 
 
 def bad_request(code: str, param: object = None) -> Handler:
@@ -479,6 +666,10 @@ def leaky_connection_error(request: httpx2.Request) -> httpx2.Response:
     raise httpx2.ConnectError(SENTINEL, request=request)
 
 
+def leaky_timeout(request: httpx2.Request) -> httpx2.Response:
+    raise httpx2.ReadTimeout(SENTINEL, request=request)
+
+
 def leaky_success(body: bytes) -> Handler:
     def handler(request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(
@@ -501,6 +692,7 @@ def leaky_success(body: bytes) -> Handler:
         leaky_status(500),
         leaky_status(503),
         leaky_connection_error,
+        leaky_timeout,
         leaky_success(
             json.dumps({"id": SENTINEL, "choices": [{"message": {"content": " "}}]}).encode()
         ),
@@ -515,14 +707,14 @@ def leaky_success(body: bytes) -> Handler:
         "server-error",
         "unavailable",
         "connection-error",
+        "timeout",
         "blank-answer",
         "non-utf8-body",
     ],
 )
 def test_error_messages_never_carry_secrets_bodies_headers_or_url_credentials(
-    monkeypatch: pytest.MonkeyPatch, handler: Handler
+    handler: Handler, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr("time.sleep", lambda _: None)
     settings = Settings(
         base_url=f"http://user:{SENTINEL}@llm.test/v1?token={SENTINEL}",
         model="modelo:3b",
@@ -534,6 +726,7 @@ def test_error_messages_never_carry_secrets_bodies_headers_or_url_credentials(
         client_for(settings, handler).complete(MESSAGES)
 
     assert SENTINEL not in str(excinfo.value)
+    assert SENTINEL not in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -545,6 +738,7 @@ def test_error_messages_never_carry_secrets_bodies_headers_or_url_credentials(
         leaky_status(429),
         leaky_status(503),
         leaky_connection_error,
+        leaky_timeout,
     ],
     ids=[
         "auth-error",
@@ -553,12 +747,10 @@ def test_error_messages_never_carry_secrets_bodies_headers_or_url_credentials(
         "rate-limit",
         "unavailable",
         "connection-error",
+        "timeout",
     ],
 )
-def test_endpoint_is_shown_by_scheme_host_and_port_only(
-    monkeypatch: pytest.MonkeyPatch, handler: Handler
-) -> None:
-    monkeypatch.setattr("time.sleep", lambda _: None)
+def test_endpoint_is_shown_by_scheme_host_and_port_only(handler: Handler) -> None:
     settings = Settings(
         base_url=f"https://user:{SENTINEL}@llm.test:8443/{SENTINEL}/v1?token={SENTINEL}#{SENTINEL}",
         model="modelo:3b",

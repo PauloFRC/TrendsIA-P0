@@ -296,6 +296,37 @@ def test_llm_error_exits_with_its_code_and_writes_only_to_stderr(
     assert capsys.readouterr() == ("", f"Erro: {error}\n")
 
 
+def test_llm_timeout_exits_6_and_names_both_timeout_settings(
+    diff_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    Path(".env").write_text(
+        "LLM_MODEL=modelo:teste\nLLM_AUTH=none\nLLM_BASE_URL=http://llm.test:8000/v1\n",
+        encoding="utf-8",
+    )
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ReadTimeout("timed out", request=request)
+
+    def factory(settings: Settings) -> OpenAIClient:
+        transport = httpx2.MockTransport(handler)
+        return OpenAIClient(
+            settings,
+            http_client=openai.DefaultHttpxClient(transport=transport),
+            sleep=lambda _: None,
+        )
+
+    code = main([str(diff_file)], client_factory=factory)
+
+    assert code == LLMUnreachableError.exit_code
+    assert capsys.readouterr() == (
+        "",
+        "Aviso: tentativa 1 de 2 falhou (APITimeoutError); nova tentativa em 1 s.\n"
+        "Aviso: tentativa 2 de 2 falhou (APITimeoutError); nova tentativa em 2 s.\n"
+        "Erro: O LLM em http://llm.test:8000 não respondeu a tempo (APITimeoutError). "
+        "Aumente LLM_TIMEOUT_READ ou LLM_TIMEOUT_CONNECT no .env.\n",
+    )
+
+
 def test_empty_diff_exits_3_without_calling_the_llm(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

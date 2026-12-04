@@ -1,7 +1,9 @@
-"""LLM client protocol and its OpenAI-compatible implementation."""
+"""LLM client protocol."""
 
 import json
-from collections.abc import Sequence
+import sys
+import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 from urllib.parse import urlsplit, urlunsplit
@@ -13,6 +15,7 @@ from openai.types.chat import ChatCompletionMessageParam
 from diff_analyzer.config import Settings
 from diff_analyzer.errors import (
     ConfigurationError,
+    DiffAnalyzerError,
     LLMAuthenticationError,
     LLMResponseError,
     LLMUnreachableError,
@@ -20,6 +23,9 @@ from diff_analyzer.errors import (
 
 # The SDK needs a key even when the endpoint has no auth.
 _NO_AUTH_KEY = "unused"
+
+_MAX_RETRIES = 2
+_BACKOFF_SECONDS = (1, 2)
 
 _PARAM_SETTINGS = {
     "temperature": "LLM_TEMPERATURE",
@@ -55,7 +61,13 @@ class OpenAIClient:
     `http_client` replaces the SDK's HTTP client.
     """
 
-    def __init__(self, settings: Settings, http_client: httpx2.Client | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        http_client: httpx2.Client | None = None,
+        *,
+        sleep: Callable[[float], None] | None = None,
+    ) -> None:
         if settings.auth == "required":
             api_key = settings.api_key.get_secret_value()
             if not api_key.strip():
@@ -68,10 +80,15 @@ class OpenAIClient:
         if http_client is None and not settings.tls_verify:
             http_client = openai.DefaultHttpxClient(verify=False)
         self._settings = settings
+        self._sleep = time.sleep if sleep is None else sleep
         self._sdk = openai.OpenAI(
-            base_url=settings.base_url, api_key=api_key, http_client=http_client
+            base_url=settings.base_url,
+            api_key=api_key,
+            http_client=http_client,
+            timeout=httpx2.Timeout(settings.timeout_read, connect=settings.timeout_connect),
+            max_retries=0,
         )
-        # Drop SDK settings read from the shell to ensure only `.env` is used.
+        # Drop SDK settings read to ensure only `.env` is used.
         self._sdk.organization = None
         self._sdk.project = None
         self._sdk._custom_headers = {}
@@ -79,41 +96,7 @@ class OpenAIClient:
     def complete(self, messages: Sequence[ChatCompletionMessageParam]) -> LLMResponse:
         """Send `messages` with the model and sampling settings; return the first choice."""
         settings = self._settings
-        try:
-            completion = self._sdk.chat.completions.create(
-                model=settings.model,
-                messages=messages,
-                temperature=settings.temperature,
-                seed=settings.seed,
-                max_tokens=settings.max_output_tokens,
-            )
-        # Messages hold safe fields only.
-        except openai.APIConnectionError as exc:
-            raise LLMUnreachableError(
-                f"Não foi possível falar com o LLM em {_safe_url(settings.base_url)} "
-                f"({type(exc).__name__}). Verifique se o servidor está rodando."
-            ) from None
-        except (openai.AuthenticationError, openai.PermissionDeniedError) as exc:
-            raise LLMAuthenticationError(
-                f"O LLM em {_safe_url(settings.base_url)} recusou a credencial "
-                f"(HTTP {exc.status_code}, {type(exc).__name__})."
-            ) from None
-        except openai.BadRequestError as exc:
-            raise _bad_request_error(settings.model, exc) from None
-        # 404 can mean an unknown model or a wrong path
-        except openai.NotFoundError as exc:
-            raise LLMResponseError(
-                f"O endpoint em {_safe_url(settings.base_url)} não encontrou o modelo."
-            ) from None
-        except (openai.RateLimitError, openai.InternalServerError):
-            raise LLMResponseError(
-                f"O LLM em {_safe_url(settings.base_url)} está indisponível."
-            ) from None
-        except openai.OpenAIError as exc:
-            raise _status_error(settings.model, exc) from None
-        # The SDK does not catch errors while decoding the body.
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            raise _unusable_response(settings.model) from None
+        completion = self._create_completion(messages)
         try:
             choice = completion.choices[0]
             content, finish_reason = choice.message.content, choice.finish_reason
@@ -126,6 +109,80 @@ class OpenAIClient:
                 f"O LLM retornou uma resposta vazia para o modelo {settings.model}."
             ) from None
         return LLMResponse(content, finish_reason)
+
+    def _create_completion(
+        self, messages: Sequence[ChatCompletionMessageParam]
+    ) -> openai.types.chat.ChatCompletion:
+        settings = self._settings
+        attempt = 0
+        while True:
+            try:
+                return self._sdk.chat.completions.create(
+                    model=settings.model,
+                    messages=messages,
+                    temperature=settings.temperature,
+                    seed=settings.seed,
+                    max_tokens=settings.max_output_tokens,
+                )
+            except (
+                openai.APITimeoutError,
+                openai.APIConnectionError,
+                openai.APIStatusError,
+            ) as exc:
+                reason = _retry_reason(exc)
+                if reason is None or attempt >= _MAX_RETRIES:
+                    raise _request_error(settings, exc) from None
+                delay = _BACKOFF_SECONDS[attempt]
+                sys.stderr.write(
+                    f"Aviso: tentativa {attempt + 1} de {_MAX_RETRIES} falhou ({reason}); "
+                    f"nova tentativa em {delay} s.\n"
+                )
+                self._sleep(delay)
+                attempt += 1
+            except openai.OpenAIError as exc:
+                raise _status_error(settings.model, exc) from None
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                raise _unusable_response(settings.model) from None
+
+
+def _retry_reason(exc: openai.APIConnectionError | openai.APIStatusError) -> str | None:
+    if isinstance(exc, openai.APIStatusError):
+        retryable = exc.status_code == 429 or exc.status_code >= 500
+        return f"HTTP {exc.status_code}" if retryable else None
+    return type(exc).__name__
+
+
+def _request_error(
+    settings: Settings, exc: openai.APIConnectionError | openai.APIStatusError
+) -> DiffAnalyzerError:
+    url = _safe_url(settings.base_url)
+    if isinstance(exc, openai.APITimeoutError):
+        return LLMUnreachableError(
+            f"O LLM em {url} não respondeu a tempo ({type(exc).__name__}). "
+            "Aumente LLM_TIMEOUT_READ ou LLM_TIMEOUT_CONNECT no .env."
+        )
+    if isinstance(exc, openai.APIConnectionError):
+        return LLMUnreachableError(
+            f"Não foi possível falar com o LLM em {url} "
+            f"({type(exc).__name__}). Verifique se o servidor está rodando."
+        )
+    if isinstance(exc, (openai.AuthenticationError, openai.PermissionDeniedError)):
+        return LLMAuthenticationError(
+            f"O LLM em {url} recusou a credencial (HTTP {exc.status_code}, {type(exc).__name__})."
+        )
+    if isinstance(exc, openai.BadRequestError):
+        return _bad_request_error(settings.model, exc)
+    if isinstance(exc, openai.NotFoundError):
+        return LLMResponseError(
+            f"O endpoint em {url} não encontrou o modelo {settings.model} (HTTP 404). "
+            "Confira LLM_MODEL na lista de modelos do endpoint e o caminho em LLM_BASE_URL."
+        )
+    if isinstance(exc, (openai.RateLimitError, openai.InternalServerError)):
+        return LLMResponseError(
+            f"O LLM em {url} está indisponível ou sobrecarregado para o modelo "
+            f"{settings.model} (HTTP {exc.status_code}). Tente novamente mais tarde."
+        )
+    return _status_error(settings.model, exc)
 
 
 def _bad_request_error(model: str, exc: openai.BadRequestError) -> LLMResponseError:

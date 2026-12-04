@@ -25,7 +25,7 @@ CLI que envia um diff (arquivo ou repositório git) a uma LLM e imprime a análi
 
 ### Intermediário (`p0-intermediario`)
 
-Não iniciado. Planejado: validação de formato e tamanho do diff, política de credencial, timeouts e retries, `--verbose` e Ctrl+C.
+Em andamento.
 
 ### Avançado (`p0-avancado`)
 
@@ -47,6 +47,7 @@ Não iniciado. Planejado: bloqueio de segredos no diff, proteção contra injeç
 | Limite de entrada: `LLM_MAX_INPUT_CHARS=60000` é uma guarda de tamanho em caracteres, não uma garantia de contexto do modelo | 
 | Política de credencial: `LLM_AUTH` explícito (`required` ou `none`), nunca inferido da URL | inferir pela URL; exigir chave sempre | Gateways locais podem exigir chave e servidores self-hosted remotos podem não exigir. `required` sem chave aborta antes de qualquer chamada de rede (exit 4, sem exibir valor); `none` envia um marcador interno e nunca lê `LLM_API_KEY`; 401/403 dá exit 5 e, com `none`, a mensagem sugere `LLM_AUTH=required`. |
 | Testes HTTP no nível do SDK: transporte `httpx2.MockTransport` injetado com `openai.DefaultHttpxClient(transport=...)` | `respx` | O SDK `openai` 3.x usa `httpx2` e o `respx` intercepta apenas o `httpx` clássico: interceptou 0 requisições do SDK quando testado. |
+| Timeouts e retries: `LLM_TIMEOUT_CONNECT` e `LLM_TIMEOUT_READ`. No máximo 2 novas tentativas com espera de 1 s e depois 2 s |
 
 ## Testes e resultados
 
