@@ -14,10 +14,10 @@ from diff_analyzer.diff_source import Commit, GitMode, Range, Staged, WorkingTre
 from diff_analyzer.errors import ConfigurationError, ErrorCode, InputError
 from diff_analyzer.llm_client import LLMResponse
 from diff_analyzer.service import AnalysisRequest, analyze
+from diff_fixtures import fixture_path, fixture_text
 from fakes import FakeLLMClient
 
 GIT = shutil.which("git") or "git"
-FILE_DIFF = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"
 
 
 def traceback_text(exc: BaseException) -> str:
@@ -95,18 +95,12 @@ def superproject(tmp_path: Path, repo: Path) -> Path:
     return repo
 
 
-def test_file_source_returns_its_content(tmp_path: Path) -> None:
-    diff_file = tmp_path / "change.diff"
-    diff_file.write_text(FILE_DIFF, encoding="utf-8")
-
-    assert read_diff(str(diff_file)) == FILE_DIFF
+def test_file_source_returns_its_content() -> None:
+    assert read_diff(str(fixture_path("valid"))) == fixture_text("valid")
 
 
-def test_invalid_utf8_is_replaced(tmp_path: Path) -> None:
-    diff_file = tmp_path / "latin1.diff"
-    diff_file.write_bytes(b"+caf\xe9\n")
-
-    assert read_diff(str(diff_file)) == "+caf\ufffd\n"
+def test_invalid_utf8_is_replaced() -> None:
+    assert read_diff(str(fixture_path("non_utf8"))) == "+caf\ufffd\n"
 
 
 def test_missing_file_is_an_input_error(tmp_path: Path) -> None:
@@ -119,24 +113,18 @@ def test_missing_file_is_an_input_error(tmp_path: Path) -> None:
     assert "missing.diff" in str(excinfo.value)
 
 
-def test_unreadable_path_is_an_input_error(tmp_path: Path) -> None:
-    not_a_dir = tmp_path / "file.diff"
-    not_a_dir.write_text(FILE_DIFF, encoding="utf-8")
-
+def test_unreadable_path_is_an_input_error() -> None:
     with pytest.raises(InputError) as excinfo:
-        read_diff(str(not_a_dir / "inner.diff"))
+        read_diff(str(fixture_path("valid") / "inner.diff"))
 
     assert excinfo.value.code is ErrorCode.DIFF_UNREADABLE
-    assert "file.diff" in str(excinfo.value)
+    assert fixture_path("valid").name in str(excinfo.value)
 
 
 @pytest.mark.parametrize("mode", [Staged(), Commit("HEAD"), Range("a..b")])
-def test_git_mode_without_repository_is_an_input_error(tmp_path: Path, mode: GitMode) -> None:
-    diff_file = tmp_path / "change.diff"
-    diff_file.write_text(FILE_DIFF, encoding="utf-8")
-
+def test_git_mode_without_repository_is_an_input_error(mode: GitMode) -> None:
     with pytest.raises(InputError) as excinfo:
-        read_diff(str(diff_file), mode)
+        read_diff(str(fixture_path("valid")), mode)
 
     assert excinfo.value.code is ErrorCode.GIT_MODE_REQUIRES_REPO
 
@@ -538,8 +526,6 @@ def test_git_missing_is_a_configuration_error_and_files_still_work(
     empty_bin = tmp_path / "empty-bin"
     empty_bin.mkdir()
     monkeypatch.setenv("PATH", str(empty_bin))
-    diff_file = tmp_path / "change.diff"
-    diff_file.write_text(FILE_DIFF, encoding="utf-8")
 
     with pytest.raises(ConfigurationError) as excinfo:
         read_diff(str(repo))
@@ -547,16 +533,12 @@ def test_git_missing_is_a_configuration_error_and_files_still_work(
     assert excinfo.value.code is ErrorCode.GIT_NOT_FOUND
     assert excinfo.value.exit_code == 4
     assert "git" in str(excinfo.value)
-    assert read_diff(str(diff_file)) == FILE_DIFF
+    assert read_diff(str(fixture_path("valid"))) == fixture_text("valid")
 
 
 @pytest.mark.parametrize("source_kind", ["file", "clean repository"])
-def test_empty_input_is_returned_as_empty_text(
-    tmp_path: Path, repo: Path, source_kind: str
-) -> None:
-    empty_file = tmp_path / "empty.diff"
-    empty_file.write_bytes(b"")
-    sources = {"file": str(empty_file), "clean repository": str(repo)}
+def test_empty_input_is_returned_as_empty_text(repo: Path, source_kind: str) -> None:
+    sources = {"file": str(fixture_path("empty")), "clean repository": str(repo)}
 
     assert read_diff(sources[source_kind]) == ""
 

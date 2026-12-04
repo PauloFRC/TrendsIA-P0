@@ -22,10 +22,10 @@ from diff_analyzer.errors import (
 )
 from diff_analyzer.llm_client import LLMResponse, OnRetry, OpenAIClient
 from diff_analyzer.prompt import DefaultPrompt, resolve_prompt
+from diff_fixtures import fixture_path, fixture_text
 from fakes import FakeLLMClient
 
 GIT = shutil.which("git") or "git"
-FILE_DIFF = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"
 ENV_EXAMPLE = Path(__file__).resolve().parents[2] / ".env.example"
 
 
@@ -37,10 +37,8 @@ def in_tmp_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def diff_file(tmp_path: Path) -> Path:
-    path = tmp_path / "change.diff"
-    path.write_text(FILE_DIFF, encoding="utf-8")
-    return path
+def diff_file() -> Path:
+    return fixture_path("valid")
 
 
 def run(argv: list[str], client: FakeLLMClient) -> int:
@@ -86,7 +84,7 @@ def test_answer_goes_to_stdout_with_a_final_newline(
 
     assert code == 0
     assert capsys.readouterr() == ("Troca a por b.\n", "")
-    assert user_message(client) == f"<diff>\n{FILE_DIFF}</diff>"
+    assert user_message(client) == f"<diff>\n{fixture_text('valid')}</diff>"
 
 
 def test_disabled_tls_verification_warns_on_stderr_before_building_the_client(
@@ -330,14 +328,10 @@ def test_llm_timeout_exits_6_and_writes_retry_warnings_and_error_to_stderr(
     assert "LLM_TIMEOUT_CONNECT" in lines[2]
 
 
-def test_empty_diff_exits_3_without_calling_the_llm(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    empty = tmp_path / "empty.diff"
-    empty.write_bytes(b"")
+def test_empty_diff_exits_3_without_calling_the_llm(capsys: pytest.CaptureFixture[str]) -> None:
     client = FakeLLMClient()
 
-    code = run([str(empty)], client)
+    code = run([str(fixture_path("empty"))], client)
 
     out, err = capsys.readouterr()
     assert code == InputError.exit_code
@@ -360,15 +354,13 @@ def test_invalid_env_exits_4_before_the_diff_is_read(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     (tmp_path / ".env").write_text("LLM_AUTH=maybe\n", encoding="utf-8")
-    empty = tmp_path / "empty.diff"
-    empty.write_bytes(b"")
     built: list[Settings] = []
 
     def factory(settings: Settings, *, on_retry: OnRetry | None = None) -> FakeLLMClient:
         built.append(settings)
         return FakeLLMClient()
 
-    code = main([str(empty)], client_factory=factory)
+    code = main([str(fixture_path("empty"))], client_factory=factory)
 
     out, err = capsys.readouterr()
     assert code == ConfigurationError.exit_code

@@ -14,8 +14,7 @@ from diff_analyzer.prompt import (
     build_messages,
     resolve_prompt,
 )
-
-FILE_DIFF = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"
+from diff_fixtures import fixture_text
 
 
 def test_default_prompt_is_stripped_and_names_the_diff_delimiters() -> None:
@@ -114,10 +113,11 @@ def test_non_utf8_prompt_file_is_an_input_error(tmp_path: Path) -> None:
 def test_messages_send_prompt_as_system_and_delimited_diff_as_user() -> None:
     # Braces stay literal: prompts have no placeholders.
     prompt = "Analise {diff} com cuidado."
+    diff = fixture_text("valid")
 
-    assert build_messages(prompt, FILE_DIFF) == [
+    assert build_messages(prompt, diff) == [
         {"role": "system", "content": prompt},
-        {"role": "user", "content": f"{DIFF_BEGIN}\n{FILE_DIFF}{DIFF_END}"},
+        {"role": "user", "content": f"{DIFF_BEGIN}\n{diff}{DIFF_END}"},
     ]
 
 
