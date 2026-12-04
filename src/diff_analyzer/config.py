@@ -34,7 +34,6 @@ _REASONS = {
     "tls_verify": "use true ou false",
     "temperature": "use um número entre 0 e 2",
     "seed": "use um inteiro maior ou igual a 0",
-    "max_input_chars": "use um inteiro maior ou igual a 1",
     "max_output_tokens": "use um inteiro maior ou igual a 1",
 }
 
@@ -93,7 +92,6 @@ class Settings(BaseSettings):
     tls_verify: bool = True
     temperature: float = Field(default=0, ge=0, le=2)
     seed: int = Field(default=42, ge=0)
-    max_input_chars: int = Field(default=60000, ge=1)
     max_output_tokens: int = Field(default=1024, ge=1)
 
     @field_validator("base_url")

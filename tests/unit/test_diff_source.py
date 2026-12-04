@@ -631,7 +631,6 @@ def test_range_without_dots_is_rejected() -> None:
     [
         fixture_text("valid"),
         fixture_text("binary"),
-        fixture_text("oversized"),
         fixture_text("fake_secret"),
         "--- a.txt\n+++ b.txt\n@@ -1 +1 @@\n-old\n+new\n",
         (
@@ -641,7 +640,7 @@ def test_range_without_dots_is_rejected() -> None:
             "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n"
         ),
     ],
-    ids=["valid", "binary", "oversized", "fake-secret", "plain-unified", "format-patch"],
+    ids=["valid", "binary", "fake-secret", "plain-unified", "format-patch"],
 )
 def test_validate_diff_accepts_valid_unified_diffs(diff: str) -> None:
     validate_diff(diff)

@@ -3,7 +3,6 @@
 import pytest
 from unidiff.patch import PatchSet
 
-from diff_analyzer.config import Settings
 from diff_fixtures import FIXTURE_NAMES, FIXTURES_DIR, fixture_bytes, fixture_path, fixture_text
 
 
@@ -56,18 +55,6 @@ def test_binary_fixture_has_git_binary_patch_and_text_hunk() -> None:
     assert len(binary_files) == 1
     assert len(text_files) == 1
     assert len(text_files[0]) >= 1
-
-
-def test_oversized_fixture_exceeds_default_limit_and_is_a_valid_diff() -> None:
-    default_limit = Settings.model_fields["max_input_chars"].default
-    assert isinstance(default_limit, int)
-
-    text = fixture_text("oversized")
-    patch = PatchSet(text)
-
-    assert len(text) > default_limit
-    assert len(patch) >= 1
-    assert all(not item.is_binary_file for item in patch)
 
 
 def test_non_utf8_fixture_has_invalid_utf8_bytes() -> None:

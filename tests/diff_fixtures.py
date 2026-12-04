@@ -11,7 +11,6 @@ FixtureName = Literal[
     "whitespace",
     "malformed",
     "binary",
-    "oversized",
     "non_utf8",
     "fake_secret",
 ]
@@ -22,7 +21,6 @@ FIXTURE_NAMES: Final[tuple[FixtureName, ...]] = (
     "whitespace",
     "malformed",
     "binary",
-    "oversized",
     "non_utf8",
     "fake_secret",
 )

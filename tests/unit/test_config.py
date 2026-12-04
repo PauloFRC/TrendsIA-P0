@@ -44,7 +44,6 @@ def test_keys_missing_from_env_use_code_defaults() -> None:
     assert settings.tls_verify is True
     assert settings.temperature == 0
     assert settings.seed == 42
-    assert settings.max_input_chars == 60000
     assert settings.max_output_tokens == 1024
 
 
@@ -112,7 +111,7 @@ def test_empty_value_falls_back_to_default() -> None:
 def test_range_boundaries_are_accepted() -> None:
     write_env(
         "LLM_MODEL=modelo:teste\nLLM_TIMEOUT_CONNECT=0.1\nLLM_TEMPERATURE=2\nLLM_SEED=0\n"
-        "LLM_MAX_INPUT_CHARS=1\nLLM_MAX_OUTPUT_TOKENS=1\n"
+        "LLM_MAX_OUTPUT_TOKENS=1\n"
     )
 
     settings = load_settings()
@@ -120,7 +119,6 @@ def test_range_boundaries_are_accepted() -> None:
     assert settings.timeout_connect == 0.1
     assert settings.temperature == 2
     assert settings.seed == 0
-    assert settings.max_input_chars == 1
     assert settings.max_output_tokens == 1
 
 
@@ -141,7 +139,6 @@ def test_base_url_is_kept_as_written() -> None:
         "LLM_TLS_VERIFY",
         "LLM_TEMPERATURE",
         "LLM_SEED",
-        "LLM_MAX_INPUT_CHARS",
         "LLM_MAX_OUTPUT_TOKENS",
     ],
 )
@@ -163,7 +160,6 @@ def test_malformed_value_names_key_without_value(key: str) -> None:
         "LLM_TEMPERATURE=2.1",
         "LLM_TEMPERATURE=-0.1",
         "LLM_SEED=-1",
-        "LLM_MAX_INPUT_CHARS=0",
         "LLM_MAX_OUTPUT_TOKENS=0",
     ],
 )
