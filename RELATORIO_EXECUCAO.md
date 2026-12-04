@@ -53,6 +53,7 @@ Validação completa sobre `e8ec19f` (2026-12-04). As execuções com LLM real f
 | Teste | Entrada ou situação | Resultado esperado | Resultado obtido |
 | --- | --- | --- | --- |
 | Validação completa | `./scripts/validate.sh` | Todos os gates passam | 325 testes, cobertura 99,35% |
+| Ambiente limpo | Container Debian, LLM local `qwen2.5-coder:7b` | Instala, executa e `validate.sh` passa | 325 testes, 99,35% |
 | Entrada válida | `examples/exemplo.diff`; `. --commit 15a53ca` | Análise em português, exit 0 | Exit 0 nos dois, quatro seções em português |
 | Reprodutibilidade | Mesmo arquivo duas vezes | Saídas iguais (não garantido) | Idênticas e iguais ao exemplo do README |
 | Sem chamada real (simulado) | Diff vazio com `FakeLLMClient` | Erro, fake nunca chamado | Passou, 0 chamadas |
