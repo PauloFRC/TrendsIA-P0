@@ -1,6 +1,8 @@
 """Reads the diff from a file or git repository, and validates it."""
 
+import logging
 import os
+import shlex
 import shutil
 import subprocess
 from collections.abc import Callable
@@ -11,6 +13,8 @@ from unidiff.errors import UnidiffParseError
 from unidiff.patch import PatchedFile, PatchSet
 
 from diff_analyzer.errors import ConfigurationError, ErrorCode, InputError
+
+logger = logging.getLogger(__name__)
 
 # Keep the output a plain, parsable whole-repository diff
 _GIT_CONFIG = (
@@ -114,6 +118,7 @@ def read_diff(
     """Return the diff text from `source`: a directory (git repository) or a file."""
     path = Path(source)
     if path.is_dir():
+        logger.debug("diff: repository %s (%s)", path, type(mode).__name__)
         return _read_git(path, mode, on_encoding_replacement)
     if not isinstance(mode, WorkingTree):
         if not path.exists():
@@ -122,6 +127,7 @@ def read_diff(
             "--staged, --commit e --range só valem quando SOURCE é um repositório git.",
             code=ErrorCode.GIT_MODE_REQUIRES_REPO,
         )
+    logger.debug("diff: file %s", path)
     return _decode_diff(_read_file(path), on_encoding_replacement)
 
 
@@ -211,7 +217,9 @@ def _read_git(
     if isinstance(mode, WorkingTree):
         repo = _checkout_root(git, repo)
         args.insert(0, f"--work-tree={repo}")
-    result = _run_git(git, repo, [*_filter_overrides(git, repo), *args])
+    overrides = _filter_overrides(git, repo)
+    logger.debug("git args: %s", shlex.join(args))
+    result = _run_git(git, repo, [*overrides, *args])
     if result.returncode == 0:
         return _decode_diff(result.stdout, on_encoding_replacement)
     if isinstance(mode, WorkingTree) and _has_no_commits(git, repo):

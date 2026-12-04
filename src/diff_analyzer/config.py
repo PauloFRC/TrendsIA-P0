@@ -1,9 +1,11 @@
 """Settings read from `.env`, with code defaults."""
 
 import io
+import logging
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit, urlunsplit
 
 from dotenv.parser import Binding, parse_stream
 from pydantic import Field, HttpUrl, SecretStr, TypeAdapter, ValidationError, field_validator
@@ -16,6 +18,8 @@ from pydantic_settings import (
 from pydantic_settings.sources.utils import parse_env_vars
 
 from diff_analyzer.errors import ConfigurationError, ErrorCode
+
+logger = logging.getLogger(__name__)
 
 AuthMode = Literal["required", "none"]
 DataEgress = Literal["local", "external"]
@@ -129,10 +133,27 @@ def load_settings() -> Settings:
             code=ErrorCode.ENV_FILE_MISSING,
         )
     try:
-        return Settings()
+        settings = Settings()
     except ValidationError as exc:
         problems = _describe(exc)
+    else:
+        logger.debug(
+            "config: model=%s endpoint=%s auth=%s connect=%gs read=%gs",
+            settings.model,
+            safe_url(settings.base_url),
+            settings.auth,
+            settings.timeout_connect,
+            settings.timeout_read,
+        )
+        return settings
     raise _config_error(problems) from None
+
+
+def safe_url(url: str) -> str:
+    """Return only the scheme, host and port of `url`."""
+    parts = urlsplit(url)
+    host = parts.netloc.rpartition("@")[2]
+    return urlunsplit((parts.scheme, host, "", "", ""))
 
 
 def _describe(exc: ValidationError) -> dict[str, str]:

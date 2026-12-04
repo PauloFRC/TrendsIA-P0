@@ -1,9 +1,12 @@
 """Command-line entry point: parses arguments, prints the result, maps errors to exit codes."""
 
 import argparse
+import logging
 import re
 import sys
-from collections.abc import Iterable
+import traceback
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import NoReturn, Protocol
 
@@ -13,6 +16,8 @@ from diff_analyzer.errors import DiffAnalyzerError
 from diff_analyzer.llm_client import LLMClient, LLMResponse, OnRetry, OpenAIClient, RetryEvent
 from diff_analyzer.prompt import DefaultPrompt, InlinePrompt, PromptFile, PromptSource
 from diff_analyzer.service import AnalysisRequest, analyze
+
+_PACKAGE_LOGGER = "diff_analyzer"
 
 
 class ClientFactory(Protocol):
@@ -57,24 +62,76 @@ class _Parser(argparse.ArgumentParser):
 
 def main(argv: list[str] | None = None, *, client_factory: ClientFactory = OpenAIClient) -> int:
     """Run the CLI with `argv` and return the exit code."""
+    verbose = False
     try:
-        args = _build_parser().parse_args(argv)
-    except SystemExit as exc:
-        return int(exc.code or 0)
-    try:
-        request = AnalysisRequest(args.source, _git_mode(args), _prompt_source(args))
-        settings = load_settings()
-        if not settings.tls_verify:
-            sys.stderr.write(
-                "Aviso: a verificação do certificado TLS está desligada (LLM_TLS_VERIFY=false).\n"
-            )
-        client = client_factory(settings, on_retry=_warn_retry)
-        response = analyze(request, client, on_encoding_replacement=_warn_encoding)
+        try:
+            args = _build_parser().parse_args(argv)
+        except SystemExit as exc:
+            return int(exc.code or 0)
+        verbose = args.verbose
+        with _debug_logs(verbose):
+            return _run(args, client_factory)
+    except KeyboardInterrupt:
+        sys.stderr.write("Interrompido pelo usuário.\n")
+        return 130
     except DiffAnalyzerError as exc:
+        if verbose:
+            _write_traceback(exc)
         sys.stderr.write(f"Erro: {exc}\n")
         return exc.exit_code
+    except Exception as exc:
+        name = type(exc).__name__
+        if verbose:
+            _write_frames(exc)
+            sys.stderr.write(f"Erro inesperado ({name}).\n")
+        else:
+            sys.stderr.write(
+                f"Erro inesperado ({name}); rode com --verbose para ver os detalhes.\n"
+            )
+        return 1
+
+
+def _run(args: argparse.Namespace, client_factory: ClientFactory) -> int:
+    request = AnalysisRequest(args.source, _git_mode(args), _prompt_source(args))
+    settings = load_settings()
+    if not settings.tls_verify:
+        sys.stderr.write(
+            "Aviso: a verificação do certificado TLS está desligada (LLM_TLS_VERIFY=false).\n"
+        )
+    client = client_factory(settings, on_retry=_warn_retry)
+    response = analyze(request, client, on_encoding_replacement=_warn_encoding)
     _print_answer(response)
     return 0
+
+
+@contextmanager
+def _debug_logs(enabled: bool) -> Iterator[None]:
+    if not enabled:
+        yield
+        return
+    logger = logging.getLogger(_PACKAGE_LOGGER)
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter("debug: %(message)s"))
+    level, propagate = logger.level, logger.propagate
+    try:
+        logger.addHandler(handler)
+        logger.setLevel(logging.DEBUG)
+        logger.propagate = False
+        yield
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+        logger.setLevel(level)
+        logger.propagate = propagate
+
+
+def _write_traceback(exc: BaseException) -> None:
+    sys.stderr.write("".join(traceback.format_exception(exc, chain=False)))
+
+
+def _write_frames(exc: BaseException) -> None:
+    frames = traceback.format_list(traceback.extract_tb(exc.__traceback__))
+    sys.stderr.write("Traceback (most recent call last):\n" + "".join(frames))
 
 
 def _warn_encoding() -> None:
@@ -132,6 +189,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     other = parser.add_argument_group("outras opções")
+    other.add_argument(
+        "--verbose",
+        action="store_true",
+        help="mostra logs de depuração e o traceback dos erros no stderr",
+    )
     other.add_argument("-h", "--help", action="help", help="mostra esta ajuda e sai")
     return parser
 

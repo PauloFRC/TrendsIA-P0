@@ -2,6 +2,7 @@
 
 import io
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -71,6 +72,7 @@ def test_help_documents_every_argument(capsys: pytest.CaptureFixture[str]) -> No
         "-p",
         "--prompt",
         "--prompt-file",
+        "--verbose",
     ]:
         assert argument in out
 
@@ -550,3 +552,180 @@ def test_invalid_non_utf8_diff_exits_3_without_warning_or_calling_the_llm(
     assert err.startswith("Erro:")
     assert "Aviso:" not in err
     assert client.calls == []
+
+
+def test_git_missing_exits_4_and_explains_how_to_install_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setattr("diff_analyzer.diff_source.shutil.which", lambda _: None)
+
+    code = run([str(repo)], FakeLLMClient())
+
+    out, err = capsys.readouterr()
+    assert code == ConfigurationError.exit_code
+    assert out == ""
+    assert err.startswith("Erro: ")
+    assert "Instale o git" in err
+
+
+SENTINEL = "SENTINEL-SECRET-1234"
+
+
+@pytest.mark.parametrize("verbose", [False, True], ids=["default", "verbose"])
+def test_domain_error_prints_a_traceback_only_with_verbose(
+    diff_file: Path, capsys: pytest.CaptureFixture[str], verbose: bool
+) -> None:
+    error = LLMResponseError("Resposta inutilizável.")
+    argv = [*(["--verbose"] if verbose else []), str(diff_file)]
+
+    code = run(argv, FakeLLMClient(error))
+
+    out, err = capsys.readouterr()
+    assert code == error.exit_code
+    assert out == ""
+    assert err.endswith(f"Erro: {error}\n")
+    assert ("Traceback (most recent call last)" in err) is verbose
+
+
+@pytest.mark.parametrize("link", ["__cause__", "__context__"])
+def test_verbose_domain_error_never_prints_the_cause_or_context(
+    diff_file: Path, capsys: pytest.CaptureFixture[str], link: str
+) -> None:
+    error = InputError("O diff está vazio.")
+    setattr(error, link, RuntimeError(SENTINEL))
+
+    code = run(["--verbose", str(diff_file)], FakeLLMClient(error))
+
+    out, err = capsys.readouterr()
+    assert code == InputError.exit_code
+    assert "Traceback (most recent call last)" in err
+    assert err.endswith(f"Erro: {error}\n")
+    assert SENTINEL not in out + err
+    assert "The above exception" not in err
+    assert "During handling" not in err
+
+
+@pytest.mark.parametrize("verbose", [False, True], ids=["default", "verbose"])
+def test_keyboard_interrupt_exits_130_with_one_line_and_no_traceback(
+    diff_file: Path, capsys: pytest.CaptureFixture[str], verbose: bool
+) -> None:
+    argv = [*(["--verbose"] if verbose else []), str(diff_file)]
+
+    code = run(argv, FakeLLMClient(KeyboardInterrupt()))
+
+    out, err = capsys.readouterr()
+    assert code == 130
+    assert out == ""
+    if verbose:
+        err = "".join(line for line in err.splitlines(True) if not line.startswith("debug: "))
+    assert err == "Interrompido pelo usuário.\n"
+
+
+def test_unexpected_error_exits_1_without_the_message_or_a_traceback(
+    diff_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code = run([str(diff_file)], FakeLLMClient(RuntimeError("detalhe interno")))
+
+    assert code == 1
+    assert capsys.readouterr() == (
+        "",
+        "Erro inesperado (RuntimeError); rode com --verbose para ver os detalhes.\n",
+    )
+
+
+def test_verbose_unexpected_error_shows_only_the_frames(
+    diff_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # SDK errors can carry request or response bodies in their message.
+    error = RuntimeError(f"message {SENTINEL}")
+    error.add_note(f"note {SENTINEL}")
+    error.__cause__ = RuntimeError(f"cause {SENTINEL}")
+
+    code = run(["--verbose", str(diff_file)], FakeLLMClient(error))
+
+    out, err = capsys.readouterr()
+    assert code == 1
+    assert out == ""
+    assert "Traceback (most recent call last)" in err
+    assert err.endswith("Erro inesperado (RuntimeError).\n")
+    assert SENTINEL not in out + err
+    assert "The above exception" not in err
+    assert "During handling" not in err
+
+
+def test_verbose_logs_the_settings_diff_size_and_llm_call_without_the_key(
+    diff_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    key = "chave-sentinel-9876"
+    Path(".env").write_text(
+        "LLM_MODEL=modelo:teste\n"
+        "LLM_AUTH=required\n"
+        f"LLM_API_KEY={key}\n"
+        f"LLM_BASE_URL=http://user:{SENTINEL}@llm.test:8000/v1?token={SENTINEL}\n",
+        encoding="utf-8",
+    )
+
+    # The real client, so SDK and HTTP loggers would show up if they were enabled.
+    code, _ = run_with_real_client(["--verbose", str(diff_file)])
+
+    out, err = capsys.readouterr()
+    assert code == 0
+    assert out == "Ok.\n"
+    assert err.splitlines()[0] == (
+        "debug: config: model=modelo:teste endpoint=http://llm.test:8000 "
+        "auth=required connect=5s read=120s"
+    )
+    assert f"debug: diff: {len(fixture_text('valid'))} characters" in err
+    assert re.search(r"debug: llm: \d+\.\d\d s, finish_reason=stop", err)
+    assert all(line.startswith("debug: ") for line in err.splitlines())
+    assert key not in out + err
+    assert SENTINEL not in out + err
+
+
+def test_verbose_logs_the_git_args_without_user_filter_commands(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    subprocess.run([GIT, "-C", str(repo), "config", "filter.x.clean", "cat"], check=True)  # noqa: S603
+    subprocess.run(  # noqa: S603
+        [GIT, "-C", str(repo), "config", "--global", "filter.x.clean", f"cat # {SENTINEL}"],
+        check=True,
+    )
+
+    code = run(["--verbose", str(repo)], FakeLLMClient(LLMResponse("Ok.", "stop")))
+
+    out, err = capsys.readouterr()
+    assert code == 0
+    assert f"debug: diff: repository {repo} (WorkingTree)" in err
+    assert "debug: git args: " in err
+    assert SENTINEL not in out + err
+
+
+def test_without_verbose_nothing_is_logged(
+    diff_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code = run([str(diff_file)], FakeLLMClient(LLMResponse("Ok.", "stop")))
+
+    out, err = capsys.readouterr()
+    assert code == 0
+    assert out == "Ok.\n"
+    assert "debug:" not in err
+
+
+def test_debug_logs_do_not_leak_between_calls(
+    diff_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = FakeLLMClient(
+        LLMResponse("Ok.", "stop"), LLMResponse("Ok.", "stop"), LLMResponse("Ok.", "stop")
+    )
+
+    run(["--verbose", str(diff_file)], client)
+    run(["--verbose", str(diff_file)], client)
+    verbose_err = capsys.readouterr().err
+    run([str(diff_file)], client)
+    out, err = capsys.readouterr()
+
+    assert verbose_err.count("debug: config:") == 2
+    assert out == "Ok.\n"
+    assert "debug:" not in err

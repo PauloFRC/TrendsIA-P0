@@ -10,7 +10,7 @@ from diff_analyzer.llm_client import LLMResponse
 class FakeLLMClient:
     """`LLMClient` that returns or raises the given outcomes in order and records each call."""
 
-    def __init__(self, *outcomes: LLMResponse | Exception) -> None:
+    def __init__(self, *outcomes: LLMResponse | BaseException) -> None:
         self._outcomes = list(outcomes)
         self.calls: list[list[ChatCompletionMessageParam]] = []
 
@@ -19,6 +19,6 @@ class FakeLLMClient:
         if not self._outcomes:
             raise AssertionError("FakeLLMClient was called more times than it has outcomes")
         outcome = self._outcomes.pop(0)
-        if isinstance(outcome, Exception):
+        if isinstance(outcome, BaseException):
             raise outcome
         return outcome

@@ -5,13 +5,12 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
-from urllib.parse import urlsplit, urlunsplit
 
 import httpx2
 import openai
 from openai.types.chat import ChatCompletionMessageParam
 
-from diff_analyzer.config import Settings
+from diff_analyzer.config import Settings, safe_url
 from diff_analyzer.errors import (
     ConfigurationError,
     DiffAnalyzerError,
@@ -170,7 +169,7 @@ def _retry_reason(exc: openai.APIConnectionError | openai.APIStatusError) -> str
 def _request_error(
     settings: Settings, exc: openai.APIConnectionError | openai.APIStatusError
 ) -> DiffAnalyzerError:
-    url = _safe_url(settings.base_url)
+    url = safe_url(settings.base_url)
     if isinstance(exc, openai.APITimeoutError):
         return LLMUnreachableError(
             f"O LLM em {url} não respondeu a tempo ({type(exc).__name__}). "
@@ -249,9 +248,3 @@ def _unusable_response(model: str) -> LLMResponseError:
         f"O LLM retornou uma resposta sem conteúdo utilizável para o modelo {model}.",
         code=ErrorCode.LLM_UNUSABLE_RESPONSE,
     )
-
-
-def _safe_url(url: str) -> str:
-    parts = urlsplit(url)
-    host = parts.netloc.rpartition("@")[2]
-    return urlunsplit((parts.scheme, host, "", "", ""))

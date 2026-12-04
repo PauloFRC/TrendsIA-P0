@@ -63,6 +63,8 @@ uv run --frozen diff-analyzer . --commit HEAD > analise.md
 
 Veja todas as opções com `uv run --frozen diff-analyzer --help`.
 
+Com `--verbose`, a CLI escreve no stderr logs de depuração e o traceback dos erros.
+
 ## Execução em container
 
 A imagem analisa `examples/exemplo.diff`.
@@ -120,12 +122,14 @@ Saída real, gerada com o modelo `qwen2.5-coder:7b` em um servidor local:
 | Código | Significado |
 | ------ | ----------- |
 | 0 | Sucesso |
+| 1 | Erro inesperado; rode com `--verbose` para ver os detalhes |
 | 2 | Argumento inválido |
 | 3 | Entrada inválida ou vazia (arquivo inexistente, diff vazio, conteúdo fora do formato de diff, referência git inválida) |
-| 4 | Configuração inválida no `.env` ou git ausente |
+| 4 | Configuração ou credencial ausente ou inválida no `.env`, ou pré-requisito ausente (git) |
 | 5 | Credencial recusada (HTTP 401/403) |
 | 6 | LLM inacessível ou tempo esgotado |
 | 7 | Erro do LLM: modelo inexistente, contexto insuficiente para o diff, 429 ou 5xx, resposta vazia ou em formato inesperado |
+| 130 | Interrompido com Ctrl+C |
 
 ## Testes
 
