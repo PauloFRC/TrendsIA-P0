@@ -3,18 +3,23 @@
 import argparse
 import re
 import sys
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from pathlib import Path
-from typing import NoReturn
+from typing import NoReturn, Protocol
 
 from diff_analyzer.config import Settings, load_settings
 from diff_analyzer.diff_source import Commit, GitMode, Range, Staged, WorkingTree
 from diff_analyzer.errors import DiffAnalyzerError
-from diff_analyzer.llm_client import LLMClient, LLMResponse, OpenAIClient
+from diff_analyzer.llm_client import LLMClient, LLMResponse, OnRetry, OpenAIClient, RetryEvent
 from diff_analyzer.prompt import DefaultPrompt, InlinePrompt, PromptFile, PromptSource
 from diff_analyzer.service import AnalysisRequest, analyze
 
-ClientFactory = Callable[[Settings], LLMClient]
+
+class ClientFactory(Protocol):
+    """Builds an `LLMClient` from `Settings` and an optional retry callback."""
+
+    def __call__(self, settings: Settings, *, on_retry: OnRetry | None = None) -> LLMClient: ...
+
 
 # Replacements for the argparse messages.
 _ARGPARSE_MESSAGES = [
@@ -63,13 +68,20 @@ def main(argv: list[str] | None = None, *, client_factory: ClientFactory = OpenA
             sys.stderr.write(
                 "Aviso: a verificação do certificado TLS está desligada (LLM_TLS_VERIFY=false).\n"
             )
-        client = client_factory(settings)
+        client = client_factory(settings, on_retry=_warn_retry)
         response = analyze(request, client)
     except DiffAnalyzerError as exc:
         sys.stderr.write(f"Erro: {exc}\n")
         return exc.exit_code
     _print_answer(response)
     return 0
+
+
+def _warn_retry(event: RetryEvent) -> None:
+    sys.stderr.write(
+        f"Aviso: tentativa {event.attempt} de {event.max_retries} falhou ({event.reason}); "
+        f"nova tentativa em {event.delay_seconds:g} s.\n"
+    )
 
 
 def _print_answer(response: LLMResponse) -> None:

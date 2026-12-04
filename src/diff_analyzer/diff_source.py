@@ -6,7 +6,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from diff_analyzer.errors import ConfigurationError, InputError
+from diff_analyzer.errors import ConfigurationError, ErrorCode, InputError
 
 # Keep the output a plain, parsable whole-repository diff
 _GIT_CONFIG = (
@@ -89,7 +89,10 @@ class Range:
     def __post_init__(self) -> None:
         _check_ref(self.spec, "--range")
         if ".." not in self.spec:
-            raise InputError(f"--range espera o formato <a>..<b>, recebido: {self.spec}")
+            raise InputError(
+                f"--range espera o formato <a>..<b>, recebido: {self.spec}",
+                code=ErrorCode.INVALID_GIT_RANGE,
+            )
 
 
 GitMode = WorkingTree | Staged | Commit | Range
@@ -103,25 +106,32 @@ def read_diff(source: str, mode: GitMode = _DEFAULT_MODE) -> str:
         return _read_git(path, mode)
     if not isinstance(mode, WorkingTree):
         if not path.exists():
-            raise InputError(f"Repositório não encontrado: {path}")
+            raise InputError(f"Repositório não encontrado: {path}", code=ErrorCode.DIFF_NOT_FOUND)
         raise InputError(
-            "--staged, --commit e --range só valem quando SOURCE é um repositório git."
+            "--staged, --commit e --range só valem quando SOURCE é um repositório git.",
+            code=ErrorCode.GIT_MODE_REQUIRES_REPO,
         )
     return _read_file(path).decode("utf-8", errors="replace")
 
 
 def _check_ref(ref: str, flag: str) -> None:
     if not ref.strip() or ref.startswith("-"):
-        raise InputError(f"{flag} espera uma referência git que não comece com '-'.")
+        raise InputError(
+            f"{flag} espera uma referência git que não comece com '-'.",
+            code=ErrorCode.INVALID_GIT_REF,
+        )
 
 
 def _read_file(path: Path) -> bytes:
     try:
         return path.read_bytes()
     except FileNotFoundError:
-        raise InputError(f"Arquivo não encontrado: {path}") from None
+        raise InputError(f"Arquivo não encontrado: {path}", code=ErrorCode.DIFF_NOT_FOUND) from None
     except OSError as exc:
-        raise InputError(f"Não foi possível ler o arquivo {path} ({exc.strerror}).") from None
+        raise InputError(
+            f"Não foi possível ler o arquivo {path} ({exc.strerror}).",
+            code=ErrorCode.DIFF_UNREADABLE,
+        ) from None
 
 
 def _git_args(mode: GitMode) -> list[str]:
@@ -143,7 +153,8 @@ def _read_git(repo: Path, mode: GitMode) -> str:
     if git is None:
         raise ConfigurationError(
             "O git não foi encontrado no PATH. Instale o git para analisar um repositório, "
-            "ou passe um arquivo .diff."
+            "ou passe um arquivo .diff.",
+            code=ErrorCode.GIT_NOT_FOUND,
         )
     args = _git_args(mode)
     if isinstance(mode, WorkingTree):
@@ -153,7 +164,10 @@ def _read_git(repo: Path, mode: GitMode) -> str:
     if result.returncode == 0:
         return result.stdout.decode("utf-8", errors="replace")
     if isinstance(mode, WorkingTree) and _has_no_commits(git, repo):
-        raise InputError(f"O repositório {repo} ainda não tem commits; use --staged.")
+        raise InputError(
+            f"O repositório {repo} ainda não tem commits; use --staged.",
+            code=ErrorCode.GIT_NO_COMMITS,
+        )
     raise _git_failure(repo, result.stderr)
 
 
@@ -172,7 +186,8 @@ def _checkout_root(git: str, source: Path) -> Path:
             break
     raise InputError(
         f"Não foi possível confirmar a raiz da árvore de trabalho de {source}. "
-        "Passe um arquivo .diff gerado em um repositório de confiança."
+        "Passe um arquivo .diff gerado em um repositório de confiança.",
+        code=ErrorCode.GIT_UNTRUSTED_REPO,
     )
 
 
@@ -197,7 +212,8 @@ def _filter_overrides(git: str, repo: Path) -> list[str]:
         if "=" in driver:
             raise InputError(
                 f"O repositório {repo} define o filtro '{driver}', com '=' no nome, "
-                "que o diff-analyzer não consegue desativar."
+                "que o diff-analyzer não consegue desativar.",
+                code=ErrorCode.GIT_UNSUPPORTED_FILTER,
             )
         default = "false" if name == "required" else ""
         overrides += ["-c", f"{key}={user_values.get(key, default)}"]
@@ -207,7 +223,9 @@ def _filter_overrides(git: str, repo: Path) -> list[str]:
 def _git_failure(repo: Path, stderr: bytes) -> InputError:
     detail = _first_line(stderr)
     suffix = f": {detail}" if detail else "."
-    return InputError(f"Falha ao obter o diff do repositório {repo}{suffix}")
+    return InputError(
+        f"Falha ao obter o diff do repositório {repo}{suffix}", code=ErrorCode.GIT_COMMAND_FAILED
+    )
 
 
 def _run_git(git: str, repo: Path, args: list[str]) -> subprocess.CompletedProcess[bytes]:
@@ -220,7 +238,8 @@ def _run_git(git: str, repo: Path, args: list[str]) -> subprocess.CompletedProce
         )
     except OSError as exc:
         raise ConfigurationError(
-            f"O git em {git} não pôde ser executado ({exc.strerror}). Reinstale o git."
+            f"O git em {git} não pôde ser executado ({exc.strerror}). Reinstale o git.",
+            code=ErrorCode.GIT_NOT_EXECUTABLE,
         ) from None
 
 

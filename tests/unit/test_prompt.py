@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from diff_analyzer.errors import InputError
+from diff_analyzer.errors import ErrorCode, InputError
 from diff_analyzer.prompt import (
     DIFF_BEGIN,
     DIFF_END,
@@ -55,8 +55,11 @@ def test_prompt_file_keeps_non_ascii_text(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("text", ["", "  \n\t"], ids=["empty", "whitespace"])
 def test_blank_inline_prompt_is_an_input_error(text: str) -> None:
-    with pytest.raises(InputError, match="-p/--prompt"):
+    with pytest.raises(InputError) as excinfo:
         resolve_prompt(InlinePrompt(text))
+
+    assert excinfo.value.code is ErrorCode.EMPTY_PROMPT
+    assert "-p/--prompt" in str(excinfo.value)
 
 
 @pytest.mark.parametrize(
@@ -68,23 +71,29 @@ def test_blank_prompt_file_is_an_input_error(tmp_path: Path, content: bytes) -> 
     path = tmp_path / "prompt.md"
     path.write_bytes(content)
 
-    with pytest.raises(InputError, match="vazio") as excinfo:
+    with pytest.raises(InputError) as excinfo:
         resolve_prompt(PromptFile(path))
+
+    assert excinfo.value.code is ErrorCode.EMPTY_PROMPT
     assert str(path) in str(excinfo.value)
 
 
 def test_missing_prompt_file_is_an_input_error(tmp_path: Path) -> None:
     path = tmp_path / "missing.md"
 
-    with pytest.raises(InputError, match="não encontrado") as excinfo:
+    with pytest.raises(InputError) as excinfo:
         resolve_prompt(PromptFile(path))
+
+    assert excinfo.value.code is ErrorCode.PROMPT_NOT_FOUND
     assert str(path) in str(excinfo.value)
     assert excinfo.value.__suppress_context__
 
 
 def test_unreadable_prompt_file_is_an_input_error(tmp_path: Path) -> None:
-    with pytest.raises(InputError, match="Não foi possível ler") as excinfo:
+    with pytest.raises(InputError) as excinfo:
         resolve_prompt(PromptFile(tmp_path))
+
+    assert excinfo.value.code is ErrorCode.PROMPT_UNREADABLE
     assert str(tmp_path) in str(excinfo.value)
     assert excinfo.value.__suppress_context__
 
@@ -93,8 +102,11 @@ def test_non_utf8_prompt_file_is_an_input_error(tmp_path: Path) -> None:
     path = tmp_path / "prompt.md"
     path.write_bytes(b"An\xe1lise")
 
-    with pytest.raises(InputError, match="UTF-8") as excinfo:
+    with pytest.raises(InputError) as excinfo:
         resolve_prompt(PromptFile(path))
+
+    assert excinfo.value.code is ErrorCode.PROMPT_INVALID_ENCODING
+    assert "UTF-8" in str(excinfo.value)
     assert str(path) in str(excinfo.value)
     assert excinfo.value.__suppress_context__
 

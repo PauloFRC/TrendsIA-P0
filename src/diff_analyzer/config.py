@@ -15,7 +15,7 @@ from pydantic_settings import (
 )
 from pydantic_settings.sources.utils import parse_env_vars
 
-from diff_analyzer.errors import ConfigurationError
+from diff_analyzer.errors import ConfigurationError, ErrorCode
 
 AuthMode = Literal["required", "none"]
 DataEgress = Literal["local", "external"]
@@ -49,9 +49,13 @@ class _LiteralDotEnvSource(DotEnvSettingsSource):
         try:
             text = file_path.read_text(encoding=self.env_file_encoding)
         except UnicodeDecodeError:
-            raise ConfigurationError("O arquivo .env não está em UTF-8.") from None
+            raise ConfigurationError(
+                "O arquivo .env não está em UTF-8.", code=ErrorCode.ENV_INVALID_ENCODING
+            ) from None
         except OSError:
-            raise ConfigurationError("Não foi possível ler o arquivo .env.") from None
+            raise ConfigurationError(
+                "Não foi possível ler o arquivo .env.", code=ErrorCode.ENV_FILE_UNREADABLE
+            ) from None
         for binding in parse_stream(io.StringIO(text)):
             if binding.error:
                 problems[f"linha {_statement_line(binding)}"] = "sintaxe inválida"
@@ -123,7 +127,8 @@ def load_settings() -> Settings:
     if not Path(".env").is_file():
         raise ConfigurationError(
             "Arquivo .env não encontrado no diretório atual. "
-            "Copie .env.example para .env e preencha as configurações de acesso."
+            "Copie .env.example para .env e preencha as configurações de acesso.",
+            code=ErrorCode.ENV_FILE_MISSING,
         )
     try:
         return Settings()
@@ -143,7 +148,9 @@ def _describe(exc: ValidationError) -> dict[str, str]:
 
 def _config_error(problems: dict[str, str]) -> ConfigurationError:
     details = "; ".join(f"{where} ({reason})" for where, reason in problems.items())
-    return ConfigurationError(f"Configuração inválida no .env: {details}.")
+    return ConfigurationError(
+        f"Configuração inválida no .env: {details}.", code=ErrorCode.ENV_INVALID_CONFIG
+    )
 
 
 def _statement_line(binding: Binding) -> int:

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from diff_analyzer.config import load_settings
-from diff_analyzer.errors import ConfigurationError
+from diff_analyzer.errors import ConfigurationError, ErrorCode
 
 SENTINEL = "sk-SENTINEL-9f3a"
 
@@ -72,9 +72,10 @@ def test_model_has_no_default_and_must_be_set_in_env(
 ) -> None:
     monkeypatch.setenv("LLM_MODEL", "from-environ")
 
-    message = str(load_error(text))
+    err = load_error(text)
 
-    assert "LLM_MODEL (informe o nome do modelo do provedor)" in message
+    assert err.code is ErrorCode.ENV_INVALID_CONFIG
+    assert "LLM_MODEL" in str(err)
 
 
 def test_process_environment_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -147,6 +148,7 @@ def test_base_url_is_kept_as_written() -> None:
 def test_malformed_value_names_key_without_value(key: str) -> None:
     err = load_error(f"{key}={SENTINEL}\n")
 
+    assert err.code is ErrorCode.ENV_INVALID_CONFIG
     assert key in str(err)
     assert SENTINEL not in str(err)
 
@@ -167,8 +169,10 @@ def test_malformed_value_names_key_without_value(key: str) -> None:
 )
 def test_out_of_range_value_is_rejected_naming_key(line: str) -> None:
     key = line.split("=")[0]
+    err = load_error(line + "\n")
 
-    assert key in str(load_error(line + "\n"))
+    assert err.code is ErrorCode.ENV_INVALID_CONFIG
+    assert key in str(err)
 
 
 @pytest.mark.parametrize(
@@ -179,8 +183,9 @@ def test_out_of_range_value_is_rejected_naming_key(line: str) -> None:
 def test_unknown_key_is_rejected_naming_line_not_content(line: str) -> None:
     err = load_error(f"LLM_AUTH=none\n\n{line}\nLLM_SEED=7\nOTHER_TOOL_TOKEN=1\n")
 
-    assert "linha 3 (chave desconhecida)" in str(err)
-    assert "linha 5 (chave desconhecida)" in str(err)
+    assert err.code is ErrorCode.ENV_INVALID_CONFIG
+    assert "linha 3" in str(err)
+    assert "linha 5" in str(err)
 
     shown = str(err).upper()
     assert "LLM_TIMEOUT_REED" not in shown
@@ -192,6 +197,7 @@ def test_unknown_key_is_rejected_naming_line_not_content(line: str) -> None:
 def test_unparsable_line_is_rejected_naming_line(bad_line: str) -> None:
     err = load_error(f"LLM_AUTH=none\n\n{bad_line}\nLLM_SEED=7\n")
 
+    assert err.code is ErrorCode.ENV_INVALID_CONFIG
     assert "linha 3" in str(err)
     assert SENTINEL not in str(err)
 
@@ -231,6 +237,7 @@ def test_env_file_not_in_utf8_is_rejected_without_its_content() -> None:
     with pytest.raises(ConfigurationError) as excinfo:
         load_settings()
 
+    assert excinfo.value.code is ErrorCode.ENV_INVALID_ENCODING
     assert "UTF-8" in str(excinfo.value)
     shown = "".join(traceback.format_exception(excinfo.value))
     assert SENTINEL not in shown
@@ -245,6 +252,7 @@ def test_unreadable_env_file_is_rejected() -> None:
     with pytest.raises(ConfigurationError) as excinfo:
         load_settings()
 
+    assert excinfo.value.code is ErrorCode.ENV_FILE_UNREADABLE
     assert ".env" in str(excinfo.value)
 
 
@@ -252,10 +260,9 @@ def test_missing_env_file_explains_how_to_create_it() -> None:
     with pytest.raises(ConfigurationError) as excinfo:
         load_settings()
 
-    assert str(excinfo.value) == (
-        "Arquivo .env não encontrado no diretório atual. "
-        "Copie .env.example para .env e preencha as configurações de acesso."
-    )
+    assert excinfo.value.code is ErrorCode.ENV_FILE_MISSING
+    assert ".env" in str(excinfo.value)
+    assert ".env.example" in str(excinfo.value)
 
 
 def test_env_directory_is_rejected_as_missing_env_file() -> None:
@@ -264,7 +271,5 @@ def test_env_directory_is_rejected_as_missing_env_file() -> None:
     with pytest.raises(ConfigurationError) as excinfo:
         load_settings()
 
-    assert str(excinfo.value) == (
-        "Arquivo .env não encontrado no diretório atual. "
-        "Copie .env.example para .env e preencha as configurações de acesso."
-    )
+    assert excinfo.value.code is ErrorCode.ENV_FILE_MISSING
+    assert ".env.example" in str(excinfo.value)

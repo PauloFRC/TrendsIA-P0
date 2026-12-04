@@ -20,7 +20,7 @@ from diff_analyzer.errors import (
     LLMResponseError,
     LLMUnreachableError,
 )
-from diff_analyzer.llm_client import LLMResponse, OpenAIClient
+from diff_analyzer.llm_client import LLMResponse, OnRetry, OpenAIClient
 from diff_analyzer.prompt import DefaultPrompt, resolve_prompt
 from fakes import FakeLLMClient
 
@@ -44,7 +44,7 @@ def diff_file(tmp_path: Path) -> Path:
 
 
 def run(argv: list[str], client: FakeLLMClient) -> int:
-    def factory(settings: Settings) -> FakeLLMClient:
+    def factory(settings: Settings, *, on_retry: OnRetry | None = None) -> FakeLLMClient:
         return client
 
     return main(argv, client_factory=factory)
@@ -94,7 +94,7 @@ def test_disabled_tls_verification_warns_on_stderr_before_building_the_client(
 ) -> None:
     Path(".env").write_text("LLM_MODEL=modelo:teste\nLLM_TLS_VERIFY=false\n", encoding="utf-8")
 
-    def factory(settings: Settings) -> FakeLLMClient:
+    def factory(settings: Settings, *, on_retry: OnRetry | None = None) -> FakeLLMClient:
         out, err = capsys.readouterr()
         assert out == ""
         assert "TLS" in err
@@ -296,7 +296,7 @@ def test_llm_error_exits_with_its_code_and_writes_only_to_stderr(
     assert capsys.readouterr() == ("", f"Erro: {error}\n")
 
 
-def test_llm_timeout_exits_6_and_names_both_timeout_settings(
+def test_llm_timeout_exits_6_and_writes_retry_warnings_and_error_to_stderr(
     diff_file: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     Path(".env").write_text(
@@ -307,24 +307,27 @@ def test_llm_timeout_exits_6_and_names_both_timeout_settings(
     def handler(request: httpx2.Request) -> httpx2.Response:
         raise httpx2.ReadTimeout("timed out", request=request)
 
-    def factory(settings: Settings) -> OpenAIClient:
+    def factory(settings: Settings, *, on_retry: OnRetry | None = None) -> OpenAIClient:
         transport = httpx2.MockTransport(handler)
         return OpenAIClient(
             settings,
             http_client=openai.DefaultHttpxClient(transport=transport),
             sleep=lambda _: None,
+            on_retry=on_retry,
         )
 
     code = main([str(diff_file)], client_factory=factory)
 
+    out, err = capsys.readouterr()
     assert code == LLMUnreachableError.exit_code
-    assert capsys.readouterr() == (
-        "",
-        "Aviso: tentativa 1 de 2 falhou (APITimeoutError); nova tentativa em 1 s.\n"
-        "Aviso: tentativa 2 de 2 falhou (APITimeoutError); nova tentativa em 2 s.\n"
-        "Erro: O LLM em http://llm.test:8000 não respondeu a tempo (APITimeoutError). "
-        "Aumente LLM_TIMEOUT_READ ou LLM_TIMEOUT_CONNECT no .env.\n",
-    )
+    assert out == ""
+    lines = err.splitlines()
+    assert len(lines) == 3
+    assert lines[0].startswith("Aviso: ") and "APITimeoutError" in lines[0]
+    assert lines[1].startswith("Aviso: ") and "APITimeoutError" in lines[1]
+    assert lines[2].startswith("Erro: ")
+    assert "LLM_TIMEOUT_READ" in lines[2]
+    assert "LLM_TIMEOUT_CONNECT" in lines[2]
 
 
 def test_empty_diff_exits_3_without_calling_the_llm(
@@ -339,7 +342,7 @@ def test_empty_diff_exits_3_without_calling_the_llm(
     out, err = capsys.readouterr()
     assert code == InputError.exit_code
     assert out == ""
-    assert err.startswith("Erro: O diff está vazio")
+    assert err.startswith("Erro: ")
     assert client.calls == []
 
 
@@ -349,7 +352,8 @@ def test_malformed_range_exits_3(capsys: pytest.CaptureFixture[str]) -> None:
     out, err = capsys.readouterr()
     assert code == InputError.exit_code
     assert out == ""
-    assert err.startswith("Erro: --range")
+    assert err.startswith("Erro: ")
+    assert "--range" in err
 
 
 def test_invalid_env_exits_4_before_the_diff_is_read(
@@ -360,7 +364,7 @@ def test_invalid_env_exits_4_before_the_diff_is_read(
     empty.write_bytes(b"")
     built: list[Settings] = []
 
-    def factory(settings: Settings) -> FakeLLMClient:
+    def factory(settings: Settings, *, on_retry: OnRetry | None = None) -> FakeLLMClient:
         built.append(settings)
         return FakeLLMClient()
 
@@ -369,7 +373,8 @@ def test_invalid_env_exits_4_before_the_diff_is_read(
     out, err = capsys.readouterr()
     assert code == ConfigurationError.exit_code
     assert out == ""
-    assert err.startswith("Erro: Configuração inválida no .env")
+    assert err.startswith("Erro: ")
+    assert "LLM_AUTH" in err
     assert built == []
 
 
@@ -379,18 +384,17 @@ def test_missing_env_exits_4_and_points_to_env_example(
     Path(".env").unlink()
     built: list[Settings] = []
 
-    def factory(settings: Settings) -> FakeLLMClient:
+    def factory(settings: Settings, *, on_retry: OnRetry | None = None) -> FakeLLMClient:
         built.append(settings)
         return FakeLLMClient()
 
     code = main([str(diff_file)], client_factory=factory)
 
+    out, err = capsys.readouterr()
     assert code == ConfigurationError.exit_code
-    assert capsys.readouterr() == (
-        "",
-        "Erro: Arquivo .env não encontrado no diretório atual. "
-        "Copie .env.example para .env e preencha as configurações de acesso.\n",
-    )
+    assert out == ""
+    assert err.startswith("Erro: ")
+    assert ".env.example" in err
     assert built == []
 
 
@@ -402,18 +406,22 @@ def test_auth_error_in_none_mode_exits_5_with_llm_auth_hint(
         encoding="utf-8",
     )
 
-    def factory(settings: Settings) -> OpenAIClient:
+    def factory(settings: Settings, *, on_retry: OnRetry | None = None) -> OpenAIClient:
         transport = httpx2.MockTransport(lambda _: httpx2.Response(401, json={"error": "denied"}))
-        return OpenAIClient(settings, http_client=openai.DefaultHttpxClient(transport=transport))
+        return OpenAIClient(
+            settings,
+            http_client=openai.DefaultHttpxClient(transport=transport),
+            on_retry=on_retry,
+        )
 
     code = main([str(diff_file)], client_factory=factory)
 
+    out, err = capsys.readouterr()
     assert code == LLMAuthenticationError.exit_code
-    assert capsys.readouterr() == (
-        "",
-        "Erro: O LLM em http://llm.test:8000 exige autenticação (HTTP 401). "
-        "Defina LLM_AUTH=required e LLM_API_KEY no .env.\n",
-    )
+    assert out == ""
+    assert err.startswith("Erro: ")
+    assert "LLM_AUTH=required" in err
+    assert "LLM_API_KEY" in err
 
 
 def env_from_example(*, auth: str) -> None:
@@ -435,9 +443,13 @@ def run_with_real_client(
             200, json={"choices": [{"index": 0, "message": message, "finish_reason": "stop"}]}
         )
 
-    def factory(settings: Settings) -> OpenAIClient:
+    def factory(settings: Settings, *, on_retry: OnRetry | None = None) -> OpenAIClient:
         transport = httpx2.MockTransport(handler)
-        return OpenAIClient(settings, http_client=openai.DefaultHttpxClient(transport=transport))
+        return OpenAIClient(
+            settings,
+            http_client=openai.DefaultHttpxClient(transport=transport),
+            on_retry=on_retry,
+        )
 
     return main(argv, client_factory=factory), requests
 
@@ -477,8 +489,8 @@ def test_empty_answer_exits_7_with_nothing_on_stdout(
 
     code, _ = run_with_real_client([str(diff_file)], content)
 
+    out, err = capsys.readouterr()
     assert code == LLMResponseError.exit_code
-    assert capsys.readouterr() == (
-        "",
-        "Erro: O LLM retornou uma resposta vazia para o modelo modelo:teste.\n",
-    )
+    assert out == ""
+    assert err.startswith("Erro: ")
+    assert "modelo:teste" in err

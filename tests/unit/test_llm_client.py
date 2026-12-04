@@ -18,11 +18,12 @@ from diff_analyzer.config import Settings
 from diff_analyzer.errors import (
     ConfigurationError,
     DiffAnalyzerError,
+    ErrorCode,
     LLMAuthenticationError,
     LLMResponseError,
     LLMUnreachableError,
 )
-from diff_analyzer.llm_client import LLMClient, LLMResponse, OpenAIClient
+from diff_analyzer.llm_client import LLMClient, LLMResponse, OnRetry, OpenAIClient, RetryEvent
 
 SENTINEL = "sk-SENTINEL-9f3a"
 MESSAGES: list[ChatCompletionMessageParam] = [
@@ -117,6 +118,7 @@ def client_for(
     settings: Settings,
     handler: Handler,
     sleep: Callable[[float], None] = _ignore_delay,
+    on_retry: OnRetry | None = None,
 ) -> LLMClient:
     # Typed as the protocol so mypy checks that OpenAIClient still implements it.
     transport = httpx2.MockTransport(handler)
@@ -124,6 +126,7 @@ def client_for(
         settings,
         http_client=openai.DefaultHttpxClient(transport=transport),
         sleep=sleep,
+        on_retry=on_retry,
     )
 
 
@@ -217,7 +220,9 @@ def test_empty_answer_is_a_response_error_naming_the_model(
     with pytest.raises(LLMResponseError) as excinfo:
         client.complete(MESSAGES)
 
-    assert str(excinfo.value) == "O LLM retornou uma resposta vazia para o modelo modelo:3b."
+    assert excinfo.value.code is ErrorCode.LLM_EMPTY_RESPONSE
+    assert "modelo:3b" in str(excinfo.value)
+    assert excinfo.value.__suppress_context__
 
 
 SHELL_SDK_SETTINGS = {
@@ -284,7 +289,9 @@ def test_required_auth_without_a_key_is_a_configuration_error_before_any_request
     with pytest.raises(ConfigurationError) as excinfo:
         client_for(settings, handler).complete(MESSAGES)
 
+    assert excinfo.value.code is ErrorCode.MISSING_API_KEY
     assert "LLM_API_KEY" in str(excinfo.value)
+    assert "LLM_AUTH=none" in str(excinfo.value)
     assert ".env" in str(excinfo.value)
     assert requests == []
 
@@ -294,6 +301,7 @@ def test_connection_failure_is_retried_twice_then_unreachable(
 ) -> None:
     requests: list[httpx2.Request] = []
     sleeps: list[float] = []
+    retries: list[RetryEvent] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
@@ -301,19 +309,19 @@ def test_connection_failure_is_retried_twice_then_unreachable(
 
     settings = Settings(model="modelo:3b", auth="none")
     with pytest.raises(LLMUnreachableError) as excinfo:
-        client_for(settings, handler, sleeps.append).complete(MESSAGES)
+        client_for(settings, handler, sleeps.append, retries.append).complete(MESSAGES)
 
     assert len(requests) == 3
     assert sleeps == [1, 2]
-    message = str(excinfo.value)
-    assert "APIConnectionError" in message
-    assert "Verifique se o servidor está rodando" in message
+    assert retries == [
+        RetryEvent(1, 2, "APIConnectionError", 1),
+        RetryEvent(2, 2, "APIConnectionError", 2),
+    ]
+    assert excinfo.value.code is ErrorCode.LLM_CONNECTION_FAILED
+    assert "APIConnectionError" in str(excinfo.value)
     assert excinfo.value.__cause__ is None
     assert excinfo.value.__suppress_context__
-    assert capsys.readouterr().err == (
-        "Aviso: tentativa 1 de 2 falhou (APIConnectionError); nova tentativa em 1 s.\n"
-        "Aviso: tentativa 2 de 2 falhou (APIConnectionError); nova tentativa em 2 s.\n"
-    )
+    assert capsys.readouterr() == ("", "")
 
 
 @pytest.mark.parametrize(
@@ -324,6 +332,7 @@ def test_timeout_is_retried_twice_then_unreachable_with_the_timeout_message(
 ) -> None:
     requests: list[httpx2.Request] = []
     sleeps: list[float] = []
+    retries: list[RetryEvent] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
@@ -331,20 +340,22 @@ def test_timeout_is_retried_twice_then_unreachable_with_the_timeout_message(
 
     settings = Settings(base_url="http://llm.test:8000/v1", model="modelo:3b", auth="none")
     with pytest.raises(LLMUnreachableError) as excinfo:
-        client_for(settings, handler, sleeps.append).complete(MESSAGES)
+        client_for(settings, handler, sleeps.append, retries.append).complete(MESSAGES)
 
     assert len(requests) == 3
     assert sleeps == [1, 2]
-    assert str(excinfo.value) == (
-        "O LLM em http://llm.test:8000 não respondeu a tempo (APITimeoutError). "
-        "Aumente LLM_TIMEOUT_READ ou LLM_TIMEOUT_CONNECT no .env."
-    )
+    assert retries == [
+        RetryEvent(1, 2, "APITimeoutError", 1),
+        RetryEvent(2, 2, "APITimeoutError", 2),
+    ]
+    assert excinfo.value.code is ErrorCode.LLM_TIMEOUT
     assert excinfo.value.exit_code == 6
-    assert "Verifique se o servidor está rodando" not in str(excinfo.value)
-    assert capsys.readouterr().err == (
-        "Aviso: tentativa 1 de 2 falhou (APITimeoutError); nova tentativa em 1 s.\n"
-        "Aviso: tentativa 2 de 2 falhou (APITimeoutError); nova tentativa em 2 s.\n"
-    )
+    message = str(excinfo.value)
+    assert "http://llm.test:8000" in message
+    assert "APITimeoutError" in message
+    assert "LLM_TIMEOUT_READ" in message
+    assert "LLM_TIMEOUT_CONNECT" in message
+    assert capsys.readouterr() == ("", "")
 
 
 def test_unmapped_http_error_is_a_generic_response_error_naming_model_and_status() -> None:
@@ -354,6 +365,7 @@ def test_unmapped_http_error_is_a_generic_response_error_naming_model_and_status
     with pytest.raises(LLMResponseError) as excinfo:
         client.complete(MESSAGES)
 
+    assert excinfo.value.code is ErrorCode.LLM_HTTP_ERROR
     message = str(excinfo.value)
     assert "modelo:3b" in message
     assert "422" in message
@@ -369,10 +381,13 @@ def test_not_found_names_the_model_and_the_settings_to_check() -> None:
     with pytest.raises(LLMResponseError) as excinfo:
         client.complete(MESSAGES)
 
-    assert str(excinfo.value) == (
-        "O endpoint em http://llm.test:8000 não encontrou o modelo modelo:3b (HTTP 404). "
-        "Confira LLM_MODEL na lista de modelos do endpoint e o caminho em LLM_BASE_URL."
-    )
+    assert excinfo.value.code is ErrorCode.LLM_MODEL_NOT_FOUND
+    message = str(excinfo.value)
+    assert "http://llm.test:8000" in message
+    assert "modelo:3b" in message
+    assert "HTTP 404" in message
+    assert "LLM_MODEL" in message
+    assert "LLM_BASE_URL" in message
     assert excinfo.value.__cause__ is None
     assert excinfo.value.__suppress_context__
 
@@ -383,6 +398,7 @@ def test_rate_limit_or_server_error_is_retried_twice_then_says_the_llm_is_unavai
 ) -> None:
     requests: list[httpx2.Request] = []
     sleeps: list[float] = []
+    retries: list[RetryEvent] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
@@ -393,23 +409,25 @@ def test_rate_limit_or_server_error_is_retried_twice_then_says_the_llm_is_unavai
         )
 
     settings = Settings(base_url="http://llm.test:8000/v1", model="modelo:3b", auth="none")
-    client = client_for(settings, handler, sleeps.append)
+    client = client_for(settings, handler, sleeps.append, retries.append)
 
     with pytest.raises(LLMResponseError) as excinfo:
         client.complete(MESSAGES)
 
     assert len(requests) == 3
     assert sleeps == [1, 2]
-    assert str(excinfo.value) == (
-        f"O LLM em http://llm.test:8000 está indisponível ou sobrecarregado para o modelo "
-        f"modelo:3b (HTTP {status}). Tente novamente mais tarde."
-    )
+    assert retries == [
+        RetryEvent(1, 2, f"HTTP {status}", 1),
+        RetryEvent(2, 2, f"HTTP {status}", 2),
+    ]
+    assert excinfo.value.code is ErrorCode.LLM_UNAVAILABLE
+    message = str(excinfo.value)
+    assert "http://llm.test:8000" in message
+    assert "modelo:3b" in message
+    assert f"HTTP {status}" in message
     assert excinfo.value.__cause__ is None
     assert excinfo.value.__suppress_context__
-    assert capsys.readouterr().err == (
-        f"Aviso: tentativa 1 de 2 falhou (HTTP {status}); nova tentativa em 1 s.\n"
-        f"Aviso: tentativa 2 de 2 falhou (HTTP {status}); nova tentativa em 2 s.\n"
-    )
+    assert capsys.readouterr() == ("", "")
 
 
 @pytest.mark.parametrize(
@@ -436,10 +454,11 @@ def test_rate_limit_or_server_error_is_retried_twice_then_says_the_llm_is_unavai
     ],
 )
 def test_http_error_outside_the_retry_set_is_requested_once(
-    status: int, headers: dict[str, str], capsys: pytest.CaptureFixture[str]
+    status: int, headers: dict[str, str]
 ) -> None:
     requests: list[httpx2.Request] = []
     sleeps: list[float] = []
+    retries: list[RetryEvent] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
@@ -448,11 +467,11 @@ def test_http_error_outside_the_retry_set_is_requested_once(
     settings = Settings(model="modelo:3b", auth="none")
 
     with pytest.raises(DiffAnalyzerError):
-        client_for(settings, handler, sleeps.append).complete(MESSAGES)
+        client_for(settings, handler, sleeps.append, retries.append).complete(MESSAGES)
 
     assert len(requests) == 1
     assert sleeps == []
-    assert capsys.readouterr().err == ""
+    assert retries == []
 
 
 @pytest.mark.parametrize(
@@ -466,10 +485,11 @@ def test_http_error_outside_the_retry_set_is_requested_once(
     ids=["unusable", "blank-answer"],
 )
 def test_a_success_answer_that_cannot_be_used_is_not_retried_even_if_asked(
-    response: httpx2.Response, capsys: pytest.CaptureFixture[str]
+    response: httpx2.Response,
 ) -> None:
     requests: list[httpx2.Request] = []
     sleeps: list[float] = []
+    retries: list[RetryEvent] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
@@ -479,32 +499,31 @@ def test_a_success_answer_that_cannot_be_used_is_not_retried_even_if_asked(
     settings = Settings(model="modelo:3b", auth="none")
 
     with pytest.raises(LLMResponseError):
-        client_for(settings, handler, sleeps.append).complete(MESSAGES)
+        client_for(settings, handler, sleeps.append, retries.append).complete(MESSAGES)
 
     assert len(requests) == 1
     assert sleeps == []
-    assert capsys.readouterr().err == ""
+    assert retries == []
 
 
-def test_a_success_after_one_failure_returns_the_answer_and_warns_once(
+def test_a_success_after_one_failure_returns_the_answer_and_reports_one_retry(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     responses = [httpx2.Response(503, json={"error": "busy"}), completion()]
     sleeps: list[float] = []
+    retries: list[RetryEvent] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
         return responses.pop(0)
 
     settings = Settings(model="modelo:3b", auth="none")
-    client = client_for(settings, handler, sleeps.append)
+    client = client_for(settings, handler, sleeps.append, retries.append)
 
     assert client.complete(MESSAGES) == LLMResponse("Análise.", "stop")
     assert responses == []
     assert sleeps == [1]
-    assert capsys.readouterr() == (
-        "",
-        "Aviso: tentativa 1 de 2 falhou (HTTP 503); nova tentativa em 1 s.\n",
-    )
+    assert retries == [RetryEvent(1, 2, "HTTP 503", 1)]
+    assert capsys.readouterr() == ("", "")
 
 
 def bad_request(code: str, param: object = None) -> Handler:
@@ -527,8 +546,8 @@ def test_context_length_rejection_is_a_response_error_about_server_context() -> 
     with pytest.raises(LLMResponseError) as excinfo:
         client.complete(MESSAGES)
 
+    assert excinfo.value.code is ErrorCode.LLM_CONTEXT_EXCEEDED
     message = str(excinfo.value)
-    assert "contexto suficiente" in message
     assert "modelo:3b" in message
     assert "400" in message
     assert SENTINEL not in message
@@ -542,28 +561,38 @@ def test_other_bad_request_keeps_the_generic_response_error() -> None:
     with pytest.raises(LLMResponseError) as excinfo:
         client.complete(MESSAGES)
 
-    message = str(excinfo.value)
-    assert "BadRequestError" in message
-    assert "contexto" not in message
+    assert excinfo.value.code is ErrorCode.LLM_HTTP_ERROR
+    assert "BadRequestError" in str(excinfo.value)
 
 
 @pytest.mark.parametrize(
-    ("code", "param", "fix"),
+    ("api_code", "param", "fix", "expected_code"),
     [
-        ("unsupported_parameter", "max_tokens", "LLM_MODEL"),
-        ("unsupported_value", "temperature", "LLM_TEMPERATURE"),
-        ("unsupported_value", "max_tokens", "LLM_MAX_OUTPUT_TOKENS"),
+        ("unsupported_parameter", "max_tokens", "LLM_MODEL", ErrorCode.LLM_UNSUPPORTED_PARAM),
+        (
+            "unsupported_value",
+            "temperature",
+            "LLM_TEMPERATURE",
+            ErrorCode.LLM_UNSUPPORTED_PARAM_VALUE,
+        ),
+        (
+            "unsupported_value",
+            "max_tokens",
+            "LLM_MAX_OUTPUT_TOKENS",
+            ErrorCode.LLM_UNSUPPORTED_PARAM_VALUE,
+        ),
     ],
 )
 def test_rejected_request_parameter_is_named_with_the_setting_to_change(
-    code: str, param: str, fix: str
+    api_code: str, param: str, fix: str, expected_code: ErrorCode
 ) -> None:
     settings = Settings(model="modelo:3b", auth="none")
-    client = client_for(settings, bad_request(code, param))
+    client = client_for(settings, bad_request(api_code, param))
 
     with pytest.raises(LLMResponseError) as excinfo:
         client.complete(MESSAGES)
 
+    assert excinfo.value.code is expected_code
     message = str(excinfo.value)
     assert param in message
     assert fix in message
@@ -584,6 +613,7 @@ def test_rejected_parameter_outside_the_sent_names_keeps_the_generic_error(
     with pytest.raises(LLMResponseError) as excinfo:
         client.complete(MESSAGES)
 
+    assert excinfo.value.code is ErrorCode.LLM_HTTP_ERROR
     message = str(excinfo.value)
     assert "BadRequestError" in message
     assert SENTINEL not in message
@@ -604,12 +634,13 @@ def test_rejected_credentials_are_an_authentication_error(status: int) -> None:
     with pytest.raises(LLMAuthenticationError) as excinfo:
         client.complete(MESSAGES)
 
-    assert str(excinfo.value) == (
-        f"O LLM em http://llm.test:8000 recusou a credencial (HTTP {status}). "
-        "Confira LLM_API_KEY no .env."
-    )
+    assert excinfo.value.code is ErrorCode.LLM_AUTH_REJECTED
     assert excinfo.value.exit_code == 5
-    assert SENTINEL not in str(excinfo.value)
+    message = str(excinfo.value)
+    assert "http://llm.test:8000" in message
+    assert f"HTTP {status}" in message
+    assert "LLM_API_KEY" in message
+    assert SENTINEL not in message
     assert excinfo.value.__cause__ is None
     assert excinfo.value.__suppress_context__
 
@@ -629,12 +660,14 @@ def test_auth_error_in_none_mode_hints_to_set_llm_auth_required(status: int) -> 
     with pytest.raises(LLMAuthenticationError) as excinfo:
         client.complete(MESSAGES)
 
-    assert str(excinfo.value) == (
-        f"O LLM em http://llm.test:8000 exige autenticação (HTTP {status}). "
-        "Defina LLM_AUTH=required e LLM_API_KEY no .env."
-    )
+    assert excinfo.value.code is ErrorCode.LLM_AUTH_REQUIRED
     assert excinfo.value.exit_code == 5
-    assert SENTINEL not in str(excinfo.value)
+    message = str(excinfo.value)
+    assert "http://llm.test:8000" in message
+    assert f"HTTP {status}" in message
+    assert "LLM_AUTH=required" in message
+    assert "LLM_API_KEY" in message
+    assert SENTINEL not in message
     assert excinfo.value.__cause__ is None
     assert excinfo.value.__suppress_context__
 
@@ -678,9 +711,11 @@ def test_success_status_without_a_usable_choice_is_a_response_error(
     settings = Settings(model="modelo:3b", auth="none")
     client = client_for(settings, lambda _: response)
 
-    with pytest.raises(LLMResponseError, match="modelo:3b") as excinfo:
+    with pytest.raises(LLMResponseError) as excinfo:
         client.complete(MESSAGES)
 
+    assert excinfo.value.code is ErrorCode.LLM_UNUSABLE_RESPONSE
+    assert "modelo:3b" in str(excinfo.value)
     assert excinfo.value.__suppress_context__
 
 
@@ -748,6 +783,7 @@ def leaky_success(body: bytes) -> Handler:
 def test_error_messages_never_carry_secrets_bodies_headers_or_url_credentials(
     handler: Handler, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    retries: list[RetryEvent] = []
     settings = Settings(
         base_url=f"http://user:{SENTINEL}@llm.test/v1?token={SENTINEL}",
         model="modelo:3b",
@@ -756,10 +792,11 @@ def test_error_messages_never_carry_secrets_bodies_headers_or_url_credentials(
     )
 
     with pytest.raises(DiffAnalyzerError) as excinfo:
-        client_for(settings, handler).complete(MESSAGES)
+        client_for(settings, handler, on_retry=retries.append).complete(MESSAGES)
 
     assert SENTINEL not in str(excinfo.value)
-    assert SENTINEL not in capsys.readouterr().err
+    assert all(SENTINEL not in event.reason for event in retries)
+    assert capsys.readouterr() == ("", "")
 
 
 @pytest.mark.parametrize(
@@ -794,6 +831,6 @@ def test_endpoint_is_shown_by_scheme_host_and_port_only(handler: Handler) -> Non
         client_for(settings, handler).complete(MESSAGES)
 
     message = str(excinfo.value)
-    assert "em https://llm.test:8443 " in message
+    assert "https://llm.test:8443" in message
     assert SENTINEL not in message
     assert "/v1" not in message

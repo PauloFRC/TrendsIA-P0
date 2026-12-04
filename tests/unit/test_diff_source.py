@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from diff_analyzer.diff_source import Commit, GitMode, Range, Staged, WorkingTree, read_diff
-from diff_analyzer.errors import ConfigurationError, InputError
+from diff_analyzer.errors import ConfigurationError, ErrorCode, InputError
 from diff_analyzer.llm_client import LLMResponse
 from diff_analyzer.service import AnalysisRequest, analyze
 from fakes import FakeLLMClient
@@ -112,16 +112,22 @@ def test_invalid_utf8_is_replaced(tmp_path: Path) -> None:
 def test_missing_file_is_an_input_error(tmp_path: Path) -> None:
     missing = tmp_path / "missing.diff"
 
-    with pytest.raises(InputError, match=r"missing\.diff"):
+    with pytest.raises(InputError) as excinfo:
         read_diff(str(missing))
+
+    assert excinfo.value.code is ErrorCode.DIFF_NOT_FOUND
+    assert "missing.diff" in str(excinfo.value)
 
 
 def test_unreadable_path_is_an_input_error(tmp_path: Path) -> None:
     not_a_dir = tmp_path / "file.diff"
     not_a_dir.write_text(FILE_DIFF, encoding="utf-8")
 
-    with pytest.raises(InputError, match=r"file\.diff"):
+    with pytest.raises(InputError) as excinfo:
         read_diff(str(not_a_dir / "inner.diff"))
+
+    assert excinfo.value.code is ErrorCode.DIFF_UNREADABLE
+    assert "file.diff" in str(excinfo.value)
 
 
 @pytest.mark.parametrize("mode", [Staged(), Commit("HEAD"), Range("a..b")])
@@ -129,14 +135,19 @@ def test_git_mode_without_repository_is_an_input_error(tmp_path: Path, mode: Git
     diff_file = tmp_path / "change.diff"
     diff_file.write_text(FILE_DIFF, encoding="utf-8")
 
-    with pytest.raises(InputError, match="reposit"):
+    with pytest.raises(InputError) as excinfo:
         read_diff(str(diff_file), mode)
+
+    assert excinfo.value.code is ErrorCode.GIT_MODE_REQUIRES_REPO
 
 
 @pytest.mark.parametrize("mode", [Staged(), Commit("HEAD"), Range("a..b")])
 def test_git_mode_with_missing_source_reports_not_found(tmp_path: Path, mode: GitMode) -> None:
-    with pytest.raises(InputError, match=r"não encontrado: .*missing"):
+    with pytest.raises(InputError) as excinfo:
         read_diff(str(tmp_path / "missing"), mode)
+
+    assert excinfo.value.code is ErrorCode.DIFF_NOT_FOUND
+    assert "missing" in str(excinfo.value)
 
 
 def test_working_tree_diffs_staged_and_unstaged_against_head(repo: Path) -> None:
@@ -271,9 +282,10 @@ def test_checkout_mismatch_is_rejected_before_sending_diff(
     monkeypatch.setattr(subprocess, "run", git_with_unexpected_root)
     client = FakeLLMClient(LLMResponse("Resumo.", "stop"))
 
-    with pytest.raises(InputError, match="raiz da árvore de trabalho"):
+    with pytest.raises(InputError) as excinfo:
         analyze(AnalysisRequest(str(repo)), client)
 
+    assert excinfo.value.code is ErrorCode.GIT_UNTRUSTED_REPO
     assert client.calls == []
 
 
@@ -362,8 +374,10 @@ def test_repository_filter_named_with_equals_is_refused(tmp_path: Path, repo: Pa
     git(repo, "config", "filter.a=b.clean", str(program))
     write(repo / "a.txt", "changed\n")
 
-    with pytest.raises(InputError, match="filtro"):
+    with pytest.raises(InputError) as excinfo:
         read_diff(str(repo))
+
+    assert excinfo.value.code is ErrorCode.GIT_UNSUPPORTED_FILTER
     assert not marker.exists()
 
 
@@ -473,8 +487,11 @@ def test_git_without_config_scopes_is_refused(
     monkeypatch.setenv("PATH", f"{old_bin}{os.pathsep}{os.environ['PATH']}")
     write(repo / "a.txt", "changed\n")
 
-    with pytest.raises(InputError, match="show-scope"):
+    with pytest.raises(InputError) as excinfo:
         read_diff(str(repo))
+
+    assert excinfo.value.code is ErrorCode.GIT_COMMAND_FAILED
+    assert "show-scope" in str(excinfo.value)
 
 
 def test_non_ascii_paths_are_not_quoted(repo: Path) -> None:
@@ -524,10 +541,12 @@ def test_git_missing_is_a_configuration_error_and_files_still_work(
     diff_file = tmp_path / "change.diff"
     diff_file.write_text(FILE_DIFF, encoding="utf-8")
 
-    with pytest.raises(ConfigurationError, match="Instale o git") as excinfo:
+    with pytest.raises(ConfigurationError) as excinfo:
         read_diff(str(repo))
 
+    assert excinfo.value.code is ErrorCode.GIT_NOT_FOUND
     assert excinfo.value.exit_code == 4
+    assert "git" in str(excinfo.value)
     assert read_diff(str(diff_file)) == FILE_DIFF
 
 
@@ -552,9 +571,11 @@ def test_git_that_cannot_run_is_a_configuration_error_without_cause(
     bad_git.chmod(0o755)
     monkeypatch.setenv("PATH", str(bad_bin))
 
-    with pytest.raises(ConfigurationError, match="git") as excinfo:
+    with pytest.raises(ConfigurationError) as excinfo:
         read_diff(str(repo))
 
+    assert excinfo.value.code is ErrorCode.GIT_NOT_EXECUTABLE
+    assert "git" in str(excinfo.value)
     assert "[Errno 8]" not in traceback_text(excinfo.value)
 
 
@@ -562,14 +583,17 @@ def test_directory_outside_a_repository_is_an_input_error(tmp_path: Path) -> Non
     plain = tmp_path / "plain"
     plain.mkdir()
 
-    with pytest.raises(InputError, match=r"(?i)not a git repository"):
+    with pytest.raises(InputError, match=r"(?i)not a git repository") as excinfo:
         read_diff(str(plain))
+
+    assert excinfo.value.code is ErrorCode.GIT_COMMAND_FAILED
 
 
 def test_unknown_ref_reports_git_error_line(repo: Path) -> None:
     with pytest.raises(InputError, match=r"fatal: .*no-such-ref") as excinfo:
         read_diff(str(repo), Commit("no-such-ref"))
 
+    assert excinfo.value.code is ErrorCode.GIT_COMMAND_FAILED
     assert "\n" not in excinfo.value.message
 
 
@@ -580,8 +604,11 @@ def test_repository_without_commits_suggests_staged_which_works(tmp_path: Path) 
     write(empty / "a.txt", "1\n")
     git(empty, "add", "a.txt")
 
-    with pytest.raises(InputError, match="--staged"):
+    with pytest.raises(InputError) as excinfo:
         read_diff(str(empty))
+
+    assert excinfo.value.code is ErrorCode.GIT_NO_COMMITS
+    assert "--staged" in str(excinfo.value)
     assert "+++ b/a.txt" in read_diff(str(empty), Staged())
 
 
@@ -595,10 +622,15 @@ def test_repository_without_commits_suggests_staged_which_works(tmp_path: Path) 
     ],
 )
 def test_ref_starting_with_dash_or_blank_is_rejected(build: Callable[[], GitMode]) -> None:
-    with pytest.raises(InputError):
+    with pytest.raises(InputError) as excinfo:
         build()
+
+    assert excinfo.value.code is ErrorCode.INVALID_GIT_REF
 
 
 def test_range_without_dots_is_rejected() -> None:
-    with pytest.raises(InputError, match=r"\.\."):
+    with pytest.raises(InputError) as excinfo:
         Range("HEAD")
+
+    assert excinfo.value.code is ErrorCode.INVALID_GIT_RANGE
+    assert ".." in str(excinfo.value)

@@ -1,7 +1,6 @@
 """LLM client protocol."""
 
 import json
-import sys
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -16,6 +15,7 @@ from diff_analyzer.config import Settings
 from diff_analyzer.errors import (
     ConfigurationError,
     DiffAnalyzerError,
+    ErrorCode,
     LLMAuthenticationError,
     LLMResponseError,
     LLMUnreachableError,
@@ -32,6 +32,19 @@ _PARAM_SETTINGS = {
     "seed": "LLM_SEED",
     "max_tokens": "LLM_MAX_OUTPUT_TOKENS",
 }
+
+
+@dataclass(frozen=True, slots=True)
+class RetryEvent:
+    """Details of a retryable LLM failure."""
+
+    attempt: int
+    max_retries: int
+    reason: str
+    delay_seconds: float
+
+
+OnRetry = Callable[[RetryEvent], None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,13 +80,15 @@ class OpenAIClient:
         http_client: httpx2.Client | None = None,
         *,
         sleep: Callable[[float], None] | None = None,
+        on_retry: OnRetry | None = None,
     ) -> None:
         if settings.auth == "required":
             api_key = settings.api_key.get_secret_value()
             if not api_key.strip():
                 raise ConfigurationError(
                     "Credencial ausente: LLM_AUTH=required exige LLM_API_KEY preenchida no .env. "
-                    "Se o endpoint não usa credencial, defina LLM_AUTH=none."
+                    "Se o endpoint não usa credencial, defina LLM_AUTH=none.",
+                    code=ErrorCode.MISSING_API_KEY,
                 )
         else:
             api_key = _NO_AUTH_KEY
@@ -81,6 +96,7 @@ class OpenAIClient:
             http_client = openai.DefaultHttpxClient(verify=False)
         self._settings = settings
         self._sleep = time.sleep if sleep is None else sleep
+        self._on_retry = on_retry
         self._sdk = openai.OpenAI(
             base_url=settings.base_url,
             api_key=api_key,
@@ -106,7 +122,8 @@ class OpenAIClient:
             raise _unusable_response(settings.model) from None
         if content is None or not content.strip():
             raise LLMResponseError(
-                f"O LLM retornou uma resposta vazia para o modelo {settings.model}."
+                f"O LLM retornou uma resposta vazia para o modelo {settings.model}.",
+                code=ErrorCode.LLM_EMPTY_RESPONSE,
             ) from None
         return LLMResponse(content, finish_reason)
 
@@ -133,10 +150,8 @@ class OpenAIClient:
                 if reason is None or attempt >= _MAX_RETRIES:
                     raise _request_error(settings, exc) from None
                 delay = _BACKOFF_SECONDS[attempt]
-                sys.stderr.write(
-                    f"Aviso: tentativa {attempt + 1} de {_MAX_RETRIES} falhou ({reason}); "
-                    f"nova tentativa em {delay} s.\n"
-                )
+                if self._on_retry is not None:
+                    self._on_retry(RetryEvent(attempt + 1, _MAX_RETRIES, reason, delay))
                 self._sleep(delay)
                 attempt += 1
             except openai.OpenAIError as exc:
@@ -159,34 +174,40 @@ def _request_error(
     if isinstance(exc, openai.APITimeoutError):
         return LLMUnreachableError(
             f"O LLM em {url} não respondeu a tempo ({type(exc).__name__}). "
-            "Aumente LLM_TIMEOUT_READ ou LLM_TIMEOUT_CONNECT no .env."
+            "Aumente LLM_TIMEOUT_READ ou LLM_TIMEOUT_CONNECT no .env.",
+            code=ErrorCode.LLM_TIMEOUT,
         )
     if isinstance(exc, openai.APIConnectionError):
         return LLMUnreachableError(
             f"Não foi possível falar com o LLM em {url} "
-            f"({type(exc).__name__}). Verifique se o servidor está rodando."
+            f"({type(exc).__name__}). Verifique se o servidor está rodando.",
+            code=ErrorCode.LLM_CONNECTION_FAILED,
         )
     if isinstance(exc, (openai.AuthenticationError, openai.PermissionDeniedError)):
         if settings.auth == "none":
             return LLMAuthenticationError(
                 f"O LLM em {url} exige autenticação (HTTP {exc.status_code}). "
-                "Defina LLM_AUTH=required e LLM_API_KEY no .env."
+                "Defina LLM_AUTH=required e LLM_API_KEY no .env.",
+                code=ErrorCode.LLM_AUTH_REQUIRED,
             )
         return LLMAuthenticationError(
             f"O LLM em {url} recusou a credencial (HTTP {exc.status_code}). "
-            "Confira LLM_API_KEY no .env."
+            "Confira LLM_API_KEY no .env.",
+            code=ErrorCode.LLM_AUTH_REJECTED,
         )
     if isinstance(exc, openai.BadRequestError):
         return _bad_request_error(settings.model, exc)
     if isinstance(exc, openai.NotFoundError):
         return LLMResponseError(
             f"O endpoint em {url} não encontrou o modelo {settings.model} (HTTP 404). "
-            "Confira LLM_MODEL na lista de modelos do endpoint e o caminho em LLM_BASE_URL."
+            "Confira LLM_MODEL na lista de modelos do endpoint e o caminho em LLM_BASE_URL.",
+            code=ErrorCode.LLM_MODEL_NOT_FOUND,
         )
     if isinstance(exc, (openai.RateLimitError, openai.InternalServerError)):
         return LLMResponseError(
             f"O LLM em {url} está indisponível ou sobrecarregado para o modelo "
-            f"{settings.model} (HTTP {exc.status_code}). Tente novamente mais tarde."
+            f"{settings.model} (HTTP {exc.status_code}). Tente novamente mais tarde.",
+            code=ErrorCode.LLM_UNAVAILABLE,
         )
     return _status_error(settings.model, exc)
 
@@ -196,18 +217,21 @@ def _bad_request_error(model: str, exc: openai.BadRequestError) -> LLMResponseEr
     if exc.code == "context_length_exceeded":
         return LLMResponseError(
             f"O servidor não oferece contexto suficiente para este diff com o modelo "
-            f"{model} (HTTP {exc.status_code}). Use um diff menor ou um modelo com mais contexto."
+            f"{model} (HTTP {exc.status_code}). Use um diff menor ou um modelo com mais contexto.",
+            code=ErrorCode.LLM_CONTEXT_EXCEEDED,
         )
     param = exc.param if isinstance(exc.param, str) and exc.param in _PARAM_SETTINGS else None
     if param is not None and exc.code == "unsupported_value":
         return LLMResponseError(
             f"O modelo {model} recusou o valor de {param} (HTTP {exc.status_code}). "
-            f"Ajuste {_PARAM_SETTINGS[param]} no .env."
+            f"Ajuste {_PARAM_SETTINGS[param]} no .env.",
+            code=ErrorCode.LLM_UNSUPPORTED_PARAM_VALUE,
         )
     if param is not None and exc.code == "unsupported_parameter":
         return LLMResponseError(
             f"O modelo {model} não aceita o parâmetro {param}, que o diff-analyzer sempre "
-            f"envia (HTTP {exc.status_code}). Escolha outro modelo em LLM_MODEL."
+            f"envia (HTTP {exc.status_code}). Escolha outro modelo em LLM_MODEL.",
+            code=ErrorCode.LLM_UNSUPPORTED_PARAM,
         )
     return _status_error(model, exc)
 
@@ -215,13 +239,15 @@ def _bad_request_error(model: str, exc: openai.BadRequestError) -> LLMResponseEr
 def _status_error(model: str, exc: openai.OpenAIError) -> LLMResponseError:
     status = f" HTTP {exc.status_code}" if isinstance(exc, openai.APIStatusError) else ""
     return LLMResponseError(
-        f"O LLM retornou erro{status} para o modelo {model} ({type(exc).__name__})."
+        f"O LLM retornou erro{status} para o modelo {model} ({type(exc).__name__}).",
+        code=ErrorCode.LLM_HTTP_ERROR,
     )
 
 
 def _unusable_response(model: str) -> LLMResponseError:
     return LLMResponseError(
-        f"O LLM retornou uma resposta sem conteúdo utilizável para o modelo {model}."
+        f"O LLM retornou uma resposta sem conteúdo utilizável para o modelo {model}.",
+        code=ErrorCode.LLM_UNUSABLE_RESPONSE,
     )
 
 

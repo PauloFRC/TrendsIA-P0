@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from diff_analyzer.errors import InputError
+from diff_analyzer.errors import ErrorCode, InputError
 from diff_analyzer.llm_client import LLMResponse
 from diff_analyzer.prompt import InlinePrompt
 from diff_analyzer.service import AnalysisRequest, analyze
@@ -36,7 +36,8 @@ def test_empty_diff_is_an_input_error_without_calling_the_llm(tmp_path: Path, da
     diff_file.write_bytes(data)
     client = FakeLLMClient()
 
-    with pytest.raises(InputError, match="O diff está vazio"):
+    with pytest.raises(InputError) as excinfo:
         analyze(AnalysisRequest(str(diff_file)), client)
 
+    assert excinfo.value.code is ErrorCode.EMPTY_DIFF
     assert client.calls == []
