@@ -1,0 +1,17 @@
+diff --git a/app/icon.bin b/app/icon.bin
+index 6735744d9c5bfa205ec44c128ac9007f124c6686..eb8845fe718346e94e2f230016eb1cf06897c7d1 100644
+GIT binary patch
+literal 13
+UcmeAS@N?(olHy|c|L-pg02_@2r~m)}
+
+literal 12
+TcmeAS@N?(olHy`uWMT#Y5cvVH
+
+diff --git a/app/info.txt b/app/info.txt
+index 159a245..3d50778 100644
+--- a/app/info.txt
++++ b/app/info.txt
+@@ -1,2 +1,2 @@
+-version=1
++version=2
+ status=draft

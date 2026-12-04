@@ -10,14 +10,22 @@ from pathlib import Path
 
 import pytest
 
-from diff_analyzer.diff_source import Commit, GitMode, Range, Staged, WorkingTree, read_diff
-from diff_analyzer.errors import ConfigurationError, InputError
+from diff_analyzer.diff_source import (
+    Commit,
+    GitMode,
+    Range,
+    Staged,
+    WorkingTree,
+    read_diff,
+    validate_diff,
+)
+from diff_analyzer.errors import ConfigurationError, ErrorCode, InputError
 from diff_analyzer.llm_client import LLMResponse
 from diff_analyzer.service import AnalysisRequest, analyze
+from diff_fixtures import fixture_path, fixture_text
 from fakes import FakeLLMClient
 
 GIT = shutil.which("git") or "git"
-FILE_DIFF = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"
 
 
 def traceback_text(exc: BaseException) -> str:
@@ -95,48 +103,95 @@ def superproject(tmp_path: Path, repo: Path) -> Path:
     return repo
 
 
-def test_file_source_returns_its_content(tmp_path: Path) -> None:
-    diff_file = tmp_path / "change.diff"
-    diff_file.write_text(FILE_DIFF, encoding="utf-8")
-
-    assert read_diff(str(diff_file)) == FILE_DIFF
+def test_file_source_returns_its_content() -> None:
+    assert read_diff(str(fixture_path("valid"))) == fixture_text("valid")
 
 
-def test_invalid_utf8_is_replaced(tmp_path: Path) -> None:
-    diff_file = tmp_path / "latin1.diff"
-    diff_file.write_bytes(b"+caf\xe9\n")
+def test_invalid_utf8_is_replaced() -> None:
+    assert read_diff(str(fixture_path("non_utf8"))) == "+caf\ufffd\n"
 
-    assert read_diff(str(diff_file)) == "+caf\ufffd\n"
+
+def test_invalid_utf8_file_invokes_encoding_replacement_callback_once() -> None:
+    calls: list[None] = []
+
+    diff = read_diff(
+        str(fixture_path("non_utf8")),
+        on_encoding_replacement=lambda: calls.append(None),
+    )
+
+    assert diff == "+caf\ufffd\n"
+    assert len(calls) == 1
+
+
+def test_multiple_invalid_utf8_sequences_invoke_callback_once() -> None:
+    calls: list[None] = []
+
+    diff = read_diff(
+        str(fixture_path("non_utf8_valid")),
+        on_encoding_replacement=lambda: calls.append(None),
+    )
+
+    assert diff == fixture_text("non_utf8_valid", errors="replace")
+    assert diff.count("\ufffd") >= 2
+    assert len(calls) == 1
+
+
+def test_valid_utf8_with_literal_replacement_char_does_not_invoke_callback(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "literal-fffd.diff"
+    path.write_bytes(b"+literal \xef\xbf\xbd char\n")
+    calls: list[None] = []
+
+    diff = read_diff(str(path), on_encoding_replacement=lambda: calls.append(None))
+
+    assert diff == "+literal \ufffd char\n"
+    assert calls == []
+
+
+def test_git_repo_with_non_utf8_content_invokes_callback_once(repo: Path) -> None:
+    (repo / "a.txt").write_bytes(b"caf\xe9\n")
+    calls: list[None] = []
+
+    diff = read_diff(str(repo), on_encoding_replacement=lambda: calls.append(None))
+
+    assert "+caf\ufffd\n" in diff
+    assert len(calls) == 1
 
 
 def test_missing_file_is_an_input_error(tmp_path: Path) -> None:
     missing = tmp_path / "missing.diff"
 
-    with pytest.raises(InputError, match=r"missing\.diff"):
+    with pytest.raises(InputError) as excinfo:
         read_diff(str(missing))
 
+    assert excinfo.value.code is ErrorCode.DIFF_NOT_FOUND
+    assert "missing.diff" in str(excinfo.value)
 
-def test_unreadable_path_is_an_input_error(tmp_path: Path) -> None:
-    not_a_dir = tmp_path / "file.diff"
-    not_a_dir.write_text(FILE_DIFF, encoding="utf-8")
 
-    with pytest.raises(InputError, match=r"file\.diff"):
-        read_diff(str(not_a_dir / "inner.diff"))
+def test_unreadable_path_is_an_input_error() -> None:
+    with pytest.raises(InputError) as excinfo:
+        read_diff(str(fixture_path("valid") / "inner.diff"))
+
+    assert excinfo.value.code is ErrorCode.DIFF_UNREADABLE
+    assert fixture_path("valid").name in str(excinfo.value)
 
 
 @pytest.mark.parametrize("mode", [Staged(), Commit("HEAD"), Range("a..b")])
-def test_git_mode_without_repository_is_an_input_error(tmp_path: Path, mode: GitMode) -> None:
-    diff_file = tmp_path / "change.diff"
-    diff_file.write_text(FILE_DIFF, encoding="utf-8")
+def test_git_mode_without_repository_is_an_input_error(mode: GitMode) -> None:
+    with pytest.raises(InputError) as excinfo:
+        read_diff(str(fixture_path("valid")), mode)
 
-    with pytest.raises(InputError, match="reposit"):
-        read_diff(str(diff_file), mode)
+    assert excinfo.value.code is ErrorCode.GIT_MODE_REQUIRES_REPO
 
 
 @pytest.mark.parametrize("mode", [Staged(), Commit("HEAD"), Range("a..b")])
 def test_git_mode_with_missing_source_reports_not_found(tmp_path: Path, mode: GitMode) -> None:
-    with pytest.raises(InputError, match=r"não encontrado: .*missing"):
+    with pytest.raises(InputError) as excinfo:
         read_diff(str(tmp_path / "missing"), mode)
+
+    assert excinfo.value.code is ErrorCode.DIFF_NOT_FOUND
+    assert "missing" in str(excinfo.value)
 
 
 def test_working_tree_diffs_staged_and_unstaged_against_head(repo: Path) -> None:
@@ -271,9 +326,10 @@ def test_checkout_mismatch_is_rejected_before_sending_diff(
     monkeypatch.setattr(subprocess, "run", git_with_unexpected_root)
     client = FakeLLMClient(LLMResponse("Resumo.", "stop"))
 
-    with pytest.raises(InputError, match="raiz da árvore de trabalho"):
+    with pytest.raises(InputError) as excinfo:
         analyze(AnalysisRequest(str(repo)), client)
 
+    assert excinfo.value.code is ErrorCode.GIT_UNTRUSTED_REPO
     assert client.calls == []
 
 
@@ -362,8 +418,10 @@ def test_repository_filter_named_with_equals_is_refused(tmp_path: Path, repo: Pa
     git(repo, "config", "filter.a=b.clean", str(program))
     write(repo / "a.txt", "changed\n")
 
-    with pytest.raises(InputError, match="filtro"):
+    with pytest.raises(InputError) as excinfo:
         read_diff(str(repo))
+
+    assert excinfo.value.code is ErrorCode.GIT_UNSUPPORTED_FILTER
     assert not marker.exists()
 
 
@@ -473,8 +531,11 @@ def test_git_without_config_scopes_is_refused(
     monkeypatch.setenv("PATH", f"{old_bin}{os.pathsep}{os.environ['PATH']}")
     write(repo / "a.txt", "changed\n")
 
-    with pytest.raises(InputError, match="show-scope"):
+    with pytest.raises(InputError) as excinfo:
         read_diff(str(repo))
+
+    assert excinfo.value.code is ErrorCode.GIT_COMMAND_FAILED
+    assert "show-scope" in str(excinfo.value)
 
 
 def test_non_ascii_paths_are_not_quoted(repo: Path) -> None:
@@ -521,23 +582,19 @@ def test_git_missing_is_a_configuration_error_and_files_still_work(
     empty_bin = tmp_path / "empty-bin"
     empty_bin.mkdir()
     monkeypatch.setenv("PATH", str(empty_bin))
-    diff_file = tmp_path / "change.diff"
-    diff_file.write_text(FILE_DIFF, encoding="utf-8")
 
-    with pytest.raises(ConfigurationError, match="Instale o git") as excinfo:
+    with pytest.raises(ConfigurationError) as excinfo:
         read_diff(str(repo))
 
+    assert excinfo.value.code is ErrorCode.GIT_NOT_FOUND
     assert excinfo.value.exit_code == 4
-    assert read_diff(str(diff_file)) == FILE_DIFF
+    assert "git" in str(excinfo.value)
+    assert read_diff(str(fixture_path("valid"))) == fixture_text("valid")
 
 
 @pytest.mark.parametrize("source_kind", ["file", "clean repository"])
-def test_empty_input_is_returned_as_empty_text(
-    tmp_path: Path, repo: Path, source_kind: str
-) -> None:
-    empty_file = tmp_path / "empty.diff"
-    empty_file.write_bytes(b"")
-    sources = {"file": str(empty_file), "clean repository": str(repo)}
+def test_empty_input_is_returned_as_empty_text(repo: Path, source_kind: str) -> None:
+    sources = {"file": str(fixture_path("empty")), "clean repository": str(repo)}
 
     assert read_diff(sources[source_kind]) == ""
 
@@ -552,9 +609,11 @@ def test_git_that_cannot_run_is_a_configuration_error_without_cause(
     bad_git.chmod(0o755)
     monkeypatch.setenv("PATH", str(bad_bin))
 
-    with pytest.raises(ConfigurationError, match="git") as excinfo:
+    with pytest.raises(ConfigurationError) as excinfo:
         read_diff(str(repo))
 
+    assert excinfo.value.code is ErrorCode.GIT_NOT_EXECUTABLE
+    assert "git" in str(excinfo.value)
     assert "[Errno 8]" not in traceback_text(excinfo.value)
 
 
@@ -562,14 +621,17 @@ def test_directory_outside_a_repository_is_an_input_error(tmp_path: Path) -> Non
     plain = tmp_path / "plain"
     plain.mkdir()
 
-    with pytest.raises(InputError, match=r"(?i)not a git repository"):
+    with pytest.raises(InputError, match=r"(?i)not a git repository") as excinfo:
         read_diff(str(plain))
+
+    assert excinfo.value.code is ErrorCode.GIT_COMMAND_FAILED
 
 
 def test_unknown_ref_reports_git_error_line(repo: Path) -> None:
     with pytest.raises(InputError, match=r"fatal: .*no-such-ref") as excinfo:
         read_diff(str(repo), Commit("no-such-ref"))
 
+    assert excinfo.value.code is ErrorCode.GIT_COMMAND_FAILED
     assert "\n" not in excinfo.value.message
 
 
@@ -580,8 +642,11 @@ def test_repository_without_commits_suggests_staged_which_works(tmp_path: Path) 
     write(empty / "a.txt", "1\n")
     git(empty, "add", "a.txt")
 
-    with pytest.raises(InputError, match="--staged"):
+    with pytest.raises(InputError) as excinfo:
         read_diff(str(empty))
+
+    assert excinfo.value.code is ErrorCode.GIT_NO_COMMITS
+    assert "--staged" in str(excinfo.value)
     assert "+++ b/a.txt" in read_diff(str(empty), Staged())
 
 
@@ -595,10 +660,148 @@ def test_repository_without_commits_suggests_staged_which_works(tmp_path: Path) 
     ],
 )
 def test_ref_starting_with_dash_or_blank_is_rejected(build: Callable[[], GitMode]) -> None:
-    with pytest.raises(InputError):
+    with pytest.raises(InputError) as excinfo:
         build()
+
+    assert excinfo.value.code is ErrorCode.INVALID_GIT_REF
 
 
 def test_range_without_dots_is_rejected() -> None:
-    with pytest.raises(InputError, match=r"\.\."):
+    with pytest.raises(InputError) as excinfo:
         Range("HEAD")
+
+    assert excinfo.value.code is ErrorCode.INVALID_GIT_RANGE
+    assert ".." in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "diff",
+    [
+        fixture_text("valid"),
+        fixture_text("binary"),
+        fixture_text("fake_secret"),
+        "--- a.txt\n+++ b.txt\n@@ -1 +1 @@\n-old\n+new\n",
+        fixture_text("format_patch"),
+    ],
+    ids=["valid", "binary", "fake-secret", "plain-unified", "format-patch"],
+)
+def test_validate_diff_accepts_valid_unified_diffs(diff: str) -> None:
+    validate_diff(diff)
+
+
+def test_validate_diff_accepts_hunkless_git_diffs(repo: Path) -> None:
+    # Mode-only change
+    (repo / "a.txt").chmod(0o755)
+    validate_diff(read_diff(str(repo)))
+    commit_all(repo, "chmod")
+
+    # Empty new file
+    write(repo / "empty.txt", "")
+    git(repo, "add", "empty.txt")
+    validate_diff(read_diff(str(repo), Staged()))
+    commit_all(repo, "empty file")
+
+    # Pure rename
+    git(repo, "mv", "b.txt", "b-renamed.txt")
+    validate_diff(read_diff(str(repo), Staged()))
+    commit_all(repo, "rename")
+
+    # Binary file diff
+    (repo / "img.bin").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x01\x02")
+    git(repo, "add", "img.bin")
+    validate_diff(read_diff(str(repo), Staged()))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        fixture_text("malformed"),
+        "+line without headers\n",
+        "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n-only one\n",
+        "--- a.txt\n+++ b.txt\n@@ -1,1 +1,1 @@\nSECRET_SENTINEL_12345\n",
+    ],
+    ids=["plain-text", "fragment", "truncated-hunk", "corrupted-hunk-line"],
+)
+def test_validate_diff_rejects_non_diff_and_corrupted_input(text: str) -> None:
+    with pytest.raises(InputError) as excinfo:
+        validate_diff(text)
+
+    err = excinfo.value
+    assert err.code is ErrorCode.INVALID_DIFF_FORMAT
+    assert err.exit_code == 3
+    assert "diff" in err.message.lower()
+    assert ".diff" in err.message
+    assert "git" in err.message.lower()
+    assert "SECRET_SENTINEL_12345" not in err.message
+    assert "UnidiffParseError" not in traceback_text(err)
+
+
+def test_validate_diff_strips_git_binary_patch_and_preserves_text_hunks() -> None:
+    stripped = validate_diff(fixture_text("binary"))
+
+    assert "Binary files a/app/icon.bin and b/app/icon.bin differ" in stripped
+    assert "app/info.txt" in stripped
+    assert "-version=1" in stripped
+    assert "+version=2" in stripped
+    for removed in ("GIT binary patch", "literal 13", "UcmeAS@", "TcmeAS@"):
+        assert removed not in stripped
+
+
+@pytest.mark.parametrize(
+    ("diff", "expected_line", "payload_token"),
+    [
+        (
+            fixture_text("binary_new"),
+            "Binary files /dev/null and b/assets/new.bin differ",
+            "LcmZQzU|<0R002M$",
+        ),
+        (
+            fixture_text("binary_deleted"),
+            "Binary files a/assets/old.bin and /dev/null differ",
+            "HcmV?d00001",
+        ),
+        (
+            fixture_text("binary_renamed"),
+            "Binary files a/old.bin and b/new.bin differ",
+            "LcmZQzU|<0R002M$",
+        ),
+        (
+            fixture_text("binary_delta"),
+            "Binary files a/data.bin and b/data.bin differ",
+            "RcmZQzU|<0R002M$0000000000",
+        ),
+        (
+            fixture_text("binary_crlf"),
+            "Binary files a/win.bin and b/win.bin differ",
+            "LcmZQzU|<0R002M$",
+        ),
+    ],
+    ids=["new", "deleted", "renamed", "delta", "crlf"],
+)
+def test_validate_diff_strips_git_binary_patch_variants(
+    diff: str, expected_line: str, payload_token: str
+) -> None:
+    stripped = validate_diff(diff)
+
+    assert expected_line in stripped.splitlines()
+    assert f"{expected_line}\n" in stripped
+    assert "GIT binary patch" not in stripped
+    assert payload_token not in stripped
+
+
+@pytest.mark.parametrize(
+    "diff",
+    [
+        fixture_text("valid"),
+        (
+            "diff --git a/img.bin b/img.bin\n"
+            "index 1111111..2222222 100644\n"
+            "Binary files a/img.bin and b/img.bin differ\n"
+        ),
+        fixture_text("format_patch"),
+        fixture_text("literal_binary_marker"),
+    ],
+    ids=["valid", "binary-summary", "format-patch", "added-git-binary-patch-line"],
+)
+def test_validate_diff_returns_diff_unchanged_without_binary_patch(diff: str) -> None:
+    assert validate_diff(diff) == diff

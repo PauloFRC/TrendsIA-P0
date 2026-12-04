@@ -2,77 +2,78 @@
 
 CLI que envia um diff (arquivo `.diff` ou repositório git) para um LLM compatível com a API da OpenAI e imprime um resumo da mudança, os arquivos alterados, possíveis problemas e sugestões.
 
-## Quickstart
+- **Problema:** entender um diff com vários arquivos e é fácil perder problemas ou o propósito da mudança.
+- **Público:** desenvolvedores que revisam código ou precisam entender o que um commit fez.
+- **Por que um LLM:** Um LLM resume o diff e aponta riscos, e o prompt define o formato da resposta.
+
+## Instalação
+
+Requisitos:
+
+- [uv](https://docs.astral.sh/uv/getting-started/installation/) 0.11.17 ou superior (< 0.12).
+- Um endpoint de LLM compatível com a API da OpenAI.
+- git 2.26 ou superior, somente para analisar repositórios.
+- [gitleaks](https://github.com/gitleaks/gitleaks#installing) 8.19 ou superior, só para `scripts/validate.sh`.
 
 ```bash
+git clone https://github.com/PauloFRC/TrendsIA-P0.git
+cd TrendsIA-P0
 uv sync --frozen        # instala as versões exatas de uv.lock
 cp .env.example .env    # preencha LLM_MODEL e LLM_API_KEY
 uv run --frozen diff-analyzer examples/exemplo.diff
 ```
 
-## Requisitos
+## Configuração
 
-- [uv](https://docs.astral.sh/uv/getting-started/installation/) 0.11.17 ou superior (< 0.12).
-- Um endpoint de LLM compatível com a API de Chat Completions da OpenAI.
-- git 2.26 ou superior, para analisar um repositório.
-- [gitleaks](https://github.com/gitleaks/gitleaks#installing) 8.19 ou superior, para `scripts/validate.sh`.
-- Docker, para a execução em container.
+A CLI lê somente o `.env` do diretório atual. Uma chave vazia usa o padrão e uma chave desconhecida dá erro.
 
-## Acesso ao LLM
+| Chave | Padrão | Efeito |
+| ----- | ------ | ------ |
+| `LLM_BASE_URL` | `https://api.openai.com/v1` | URL http ou https do endpoint |
+| `LLM_MODEL` | obrigatória | Nome exato do modelo no endpoint |
+| `LLM_AUTH` | `required` | `required` envia `LLM_API_KEY`, que não pode ficar vazia |
+| `LLM_API_KEY` | vazia | Chave de API |
+| `LLM_TIMEOUT_CONNECT` | `5` | Segundos para conectar ao endpoint |
+| `LLM_TIMEOUT_READ` | `120` | Segundos de espera pela resposta |
+| `LLM_TLS_VERIFY` | `true` | `false` desliga a verificação do certificado TLS e mostra um aviso |
+| `LLM_TEMPERATURE` | `0` | Temperatura, de 0 a 2 |
+| `LLM_SEED` | `42` | Semente enviada ao modelo |
+| `LLM_MAX_OUTPUT_TOKENS` | `1024` | Limite de tokens da resposta |
+| `LLM_DATA_EGRESS` | `external` | **Ainda sem efeito.** |
 
-A configuração vem do `.env`. Por isso, rode a CLI a partir da pasta do projeto. Cada chave está descrita em `.env.example`.
-
-Provedor com chave de API (padrão do `.env.example`):
-
-```dotenv
-LLM_BASE_URL=https://api.openai.com/v1
-LLM_MODEL=<modelo disponível na sua conta>
-LLM_AUTH=required
-LLM_API_KEY=<sua chave>
-```
-
-Servidor sem credencial: use `LLM_AUTH=none`, deixe `LLM_API_KEY` vazio e ajuste `LLM_BASE_URL` e `LLM_MODEL` para o servidor.
-
+- Endpoint sem credencial: `LLM_AUTH=none` e `LLM_API_KEY` vazia.
 - A chave fica somente no `.env`. Nunca a coloque em `.env.example`, no código ou em um commit.
-- O tamanho do contexto depende do provedor ou servidor.
 
 ## Execução
 
 ```bash
-uv run --frozen diff-analyzer examples/exemplo.diff         # arquivo .diff
-uv run --frozen diff-analyzer .                             # mudanças não commitadas (git diff HEAD)
-uv run --frozen diff-analyzer . --staged                    # só as mudanças preparadas
-uv run --frozen diff-analyzer . --commit HEAD               # um commit
-uv run --frozen diff-analyzer . --range HEAD~3..HEAD        # intervalo de commits
-uv run --frozen diff-analyzer "$PWD" --commit HEAD          # outro repositório: troque "$PWD" pelo caminho dele
+uv run --frozen diff-analyzer examples/exemplo.diff           # arquivo .diff
+uv run --frozen diff-analyzer .                               # mudanças não commitadas (git diff HEAD)
+uv run --frozen diff-analyzer . --staged                      # só as mudanças preparadas
+uv run --frozen diff-analyzer . --commit HEAD                 # um commit
+uv run --frozen diff-analyzer . --range HEAD~3..HEAD          # intervalo de commits
+uv run --frozen diff-analyzer /caminho/do/repo --commit HEAD  # outro repositório
+uv run --frozen diff-analyzer . --commit HEAD > analise.md    # salva a análise
 ```
 
-O prompt padrão está em `src/diff_analyzer/prompts/default.md`; edite-o para mudar todas as execuções. Para uma execução só:
+- O prompt padrão está em `src/diff_analyzer/prompts/default.md`. Para uma execução, troque-o por `-p "texto"` ou `--prompt-file arquivo.md`.
+- `--verbose` acrescenta logs de depuração e o traceback dos erros.
+- `--help` lista todas as opções.
 
-```bash
-uv run --frozen diff-analyzer . --commit HEAD -p "Liste os riscos de segurança."
-cp src/diff_analyzer/prompts/default.md meu-prompt.md
-uv run --frozen diff-analyzer . --commit HEAD --prompt-file meu-prompt.md
-```
+## Erros
 
-A CLI não grava arquivos. Para salvar a análise, use:
+Cada erro sai no stderr como `Erro: <mensagem>`.
 
-```bash
-uv run --frozen diff-analyzer . --commit HEAD > analise.md
-```
-
-Veja todas as opções com `uv run --frozen diff-analyzer --help`.
-
-## Execução em container
-
-A imagem analisa `examples/exemplo.diff`.
-
-```bash
-cp .env.example .env.container
-docker build -t diff-analyzer:latest .
-docker run --rm diff-analyzer:latest
-docker save --output diff-analyzer.tar diff-analyzer:latest
-```
+| Código | Situação | O que fazer |
+| ------ | -------- | ----------- |
+| 1 | Erro inesperado | Rode de novo com `--verbose` |
+| 2 | Argumento ausente, desconhecido ou combinação inválida | Veja `--help` |
+| 3 | Arquivo inexistente, diff vazio ou fora do formato, referência git inválida, prompt vazio | Corrija a entrada citada |
+| 4 | `.env` ausente ou inválido, `LLM_API_KEY` vazia, git ausente | `cp .env.example .env`, corrija a chave citada, instale o git |
+| 5 | Credencial recusada (HTTP 401/403) | Confira `LLM_API_KEY`, ou use `LLM_AUTH=required` |
+| 6 | Endpoint inacessível ou tempo esgotado | Confira `LLM_BASE_URL` e o servidor, ou aumente os timeouts |
+| 7 | Modelo inexistente, contexto insuficiente, 429/5xx, resposta vazia | Confira `LLM_MODEL`, use um diff menor ou tente mais tarde |
+| 130 | Interrompido com Ctrl+C | - |
 
 ## Exemplo de entrada e saída
 
@@ -115,42 +116,31 @@ Saída real, gerada com o modelo `qwen2.5-coder:7b` em um servidor local:
    - Considerar adicionar um tipo de verificação para garantir que os valores de desconto sejam válidos (por exemplo, entre 0 e 1).
 ```
 
-## Códigos de saída
+## Execução em container
 
-| Código | Significado |
-| ------ | ----------- |
-| 0 | Sucesso |
-| 2 | Argumento inválido |
-| 3 | Entrada inválida ou vazia (arquivo inexistente, diff vazio, referência git inválida) |
-| 4 | Configuração inválida no `.env` ou git ausente |
-| 5 | Credencial recusada (HTTP 401/403) |
-| 6 | LLM inacessível ou tempo esgotado |
-| 7 | Erro do LLM: modelo inexistente, contexto insuficiente para o diff, 429 ou 5xx |
+A imagem analisa `examples/exemplo.diff` com a configuração de `.env.container`. Requer Docker.
+
+```bash
+cp .env.example .env.container   # preencha antes do build
+docker build -t diff-analyzer:latest .
+docker run --rm diff-analyzer:latest
+docker save --output diff-analyzer.tar diff-analyzer:latest
+```
+
+A imagem e o `.tar` contêm a chave de `.env.container`: não os compartilhe.
 
 ## Testes
 
 ```bash
-uv run --frozen pytest
-./scripts/validate.sh   # lockfile, lint, formatação, mypy, testes com cobertura > 90%, gitleaks
+uv run --frozen pytest   # testes unitários
+./scripts/validate.sh    # lockfile, lint, formatação, mypy, testes com cobertura > 90%, gitleaks
 ```
-
-## Problema
-
-Revisar uma mudança ou entender o que um commit fez exige ler o diff linha a linha. Em diffs com vários arquivos isso toma tempo, e é fácil não perceber problemas ou o propósito das mudanças.
-
-## Quem se beneficia
-
-Desenvolvedores que revisam código, próprio ou de outra pessoa, ou que precisam entender o que uma mudança fez.
-
-## Por que um LLM
-
-Linters e checadores de tipo acham violações de regras fixas, mas nenhum explica a mudança ou aponta erros. Um LLM resume o diff, aponta riscos, e o formato da resposta muda pelo prompt.
 
 ## Como funciona
 
 1. Lê a configuração do `.env`.
 2. Lê o diff do arquivo ou do repositório (via `git`).
-3. Envia o prompt como mensagem de sistema e o diff, entre `<diff>` e `</diff>`.
+3. Envia o prompt como mensagem de sistema e o diff entre `<diff>` e `</diff>`.
 4. Imprime a resposta.
 
 ## Limites do projeto
@@ -161,9 +151,7 @@ Linters e checadores de tipo acham violações de regras fixas, mas nenhum expli
 
 ## Limitações conhecidas
 
-- **O modelo erra e omite.** Modelos podem não entender o código e os motivos das mudanças, especialmente por não ter o contexto do projeto inteiro, mas apenas o diff.
-- **Corte silencioso.** Alguns servidores cortam uma entrada maior que o contexto sem avisar. O sistema não detecta isso e a resposta pode ignorar parte do diff ou o prompt.
-- **Validações ausentes:** o conteúdo não é validado como diff; uma resposta cortada ou vazia não gera aviso.
-- **Injeção de prompt.** Texto dentro do diff ainda pode mudar a resposta do modelo.
-- **Repositório de outra pessoa.** Um repositório pode configurar comandos para o git executar. Ao gerar o diff, a CLI desativa os que o git conhece para isso: fsmonitor, hooks, filtros definidos no repositório, verificação de assinatura, download de objetos ausentes e diff externo em submódulos. Filtros de configuração global ou do sistema, como o do Git LFS, continuam valendo.
-- **Raiz da árvore de trabalho.** No modo padrão, o diff usa a raiz do checkout selecionado. Se o Git informar outra raiz, a CLI encerra com código 3 antes de enviar o diff ao LLM. Essa checagem não isola o Git de repositórios não confiáveis.
+- **O modelo erra e omite.** Ele vê só o diff, não o projeto.
+- **Corte silencioso.** Alguns servidores cortam sem avisar uma entrada maior que o contexto, e a resposta ignora parte do diff ou o prompt.
+- **Injeção de prompt.** Texto dentro do diff pode mudar a resposta do modelo.
+- **Repositório de outra pessoa.** A CLI desativa os comandos que um repositório pode configurar para o git (fsmonitor, hooks, filtros do repositório, verificação de assinatura, download de objetos, diff externo em submódulos) e recusa um checkout cuja raiz o git informa diferente. Filtros globais, como o do Git LFS, continuam valendo, mas não isola o git de um repositório não confiável.

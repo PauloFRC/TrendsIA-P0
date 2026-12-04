@@ -6,7 +6,7 @@ from pathlib import Path
 
 from openai.types.chat import ChatCompletionMessageParam
 
-from diff_analyzer.errors import InputError
+from diff_analyzer.errors import ErrorCode, InputError
 
 DIFF_BEGIN = "<diff>"
 DIFF_END = "</diff>"
@@ -47,7 +47,7 @@ def resolve_prompt(source: PromptSource) -> str:
             blank = f"O arquivo de prompt {path} está vazio."
     text = text.strip()
     if not text:
-        raise InputError(blank)
+        raise InputError(blank, code=ErrorCode.EMPTY_PROMPT)
     return text
 
 
@@ -64,13 +64,19 @@ def _read_prompt_file(path: Path) -> str:
     try:
         data = path.read_bytes()
     except FileNotFoundError:
-        raise InputError(f"Arquivo de prompt não encontrado: {path}") from None
+        raise InputError(
+            f"Arquivo de prompt não encontrado: {path}", code=ErrorCode.PROMPT_NOT_FOUND
+        ) from None
     except OSError as exc:
         raise InputError(
-            f"Não foi possível ler o arquivo de prompt {path} ({exc.strerror})."
+            f"Não foi possível ler o arquivo de prompt {path} ({exc.strerror}).",
+            code=ErrorCode.PROMPT_UNREADABLE,
         ) from None
     try:
         # utf-8-sig drops a leading byte order mark.
         return data.decode("utf-8-sig")
     except UnicodeDecodeError:
-        raise InputError(f"O arquivo de prompt {path} não está em UTF-8.") from None
+        raise InputError(
+            f"O arquivo de prompt {path} não está em UTF-8.",
+            code=ErrorCode.PROMPT_INVALID_ENCODING,
+        ) from None

@@ -19,7 +19,7 @@ Primeira versão (tag `p0-basico`): a CLI envia um diff a um LLM e imprime uma a
 
 ### Limitações conhecidas
 
-- `LLM_TIMEOUT_CONNECT`, `LLM_TIMEOUT_READ`, `LLM_MAX_INPUT_CHARS` e `LLM_DATA_EGRESS` são validadas, mas ainda não têm efeito.
+- `LLM_MAX_INPUT_CHARS` e `LLM_DATA_EGRESS` são validadas, mas ainda não têm efeito.
 - Texto que não é um diff é enviado e analisado, com exit 0.
 - Alguns servidores cortam uma entrada maior que o contexto sem avisar e a ferramenta não detecta.
 - Possibilidade de injeção de prompt.
