@@ -85,6 +85,11 @@ Validação completa sobre `e8ec19f` (2026-12-04). As execuções com LLM real f
 - **Como foi identificado:** teste manual com texto comum e revisão do código feita por um painel de modelos.
 - **Como foi tratado:** o diff é validado com `unidiff.PatchSet` antes da chamada ao LLM. Texto comum ou hunks corrompidos saem com exit 3 e uma mensagem fixa sobre o formato esperado. Diffs git sem hunks (renomeação, permissão, binários) e `git format-patch` continuam aceitos.
 
+### Timeout de conexão é testado apenas no Linux
+
+- **O que acontece:** o teste de timeout de conexão do stub só roda no Linux. Em outros sistemas ele é pulado.
+- **Por que permanece:** é a melhor forma de provocar um timeout de conexão de forma determinística.
+
 ### Segredos em mensagens de erro (corrigido)
 
 - **O que aconteceu:** uma chave colada no lugar da linha `LLM_API_KEY=` inteira aparecia no erro como nome de chave desconhecida, e o caminho da URL do endpoint, que pode conter token, aparecia nos erros de conexão e autenticação.
