@@ -69,6 +69,7 @@ Validação completa sobre `e8ec19f` (2026-12-04). As execuções com LLM real f
 | Erro do LLM | Modelo inexistente (404) e contexto excedido (400) | Exit 7 | Exit 7, mensagem de contexto |
 | Resposta vazia (simulado) | LLM responde com texto vazio | Exit 7, nada no stdout | Exit 7: `O LLM retornou uma resposta vazia para o modelo ...` |
 | Interrupção (simulado) | Ctrl+C durante a chamada | Exit 130, sem traceback | Exit 130: `Interrompido pelo usuário.` |
+| Validação completa | `./scripts/validate.sh` | Todos os gates passam | 373 testes em 10,5 s, cobertura 99,35% |
 
 ## Falhas e limitações
 

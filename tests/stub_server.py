@@ -68,11 +68,13 @@ def empty_content(content_is_null: bool = True) -> ReplyPlan:
     return success(None if content_is_null else "")
 
 
-def error(status: int, headers: Mapping[str, str] | None = None) -> ReplyPlan:
-    """An error body with the given status and extra headers."""
+def error(
+    status: int, headers: Mapping[str, str] | None = None, message: str | None = None
+) -> ReplyPlan:
+    """An error body with the given status, extra headers and error message."""
     payload = {
         "error": {
-            "message": f"stub error {status}",
+            "message": f"stub error {status}" if message is None else message,
             "type": "invalid_request_error",
             "param": None,
             "code": "stub_error",

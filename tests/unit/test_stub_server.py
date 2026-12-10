@@ -99,6 +99,17 @@ def test_status_and_headers_reach_the_client(stub_server: StubServer, status: in
     assert [request.path for request in stub_server.requests] == [CHAT_PATH] * 2
 
 
+def test_error_body_message_can_be_replaced(stub_server: StubServer) -> None:
+    stub_server.enqueue(error(400, message="corpo do stub"))
+    url = f"{stub_server.base_url}/chat/completions"
+
+    with httpx2.Client(timeout=timeout()) as http:
+        response = http.post(url, json={})
+
+    payload: Any = response.json()
+    assert payload["error"]["message"] == "corpo do stub"
+
+
 DOMAIN_CASES = [
     (400, LLMResponseError),
     (401, LLMAuthenticationError),
