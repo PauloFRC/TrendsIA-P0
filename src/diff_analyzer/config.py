@@ -91,10 +91,10 @@ class Settings(BaseSettings):
     auth: AuthMode = "required"
     api_key: SecretStr = SecretStr("")
     data_egress: DataEgress = "external"
-    timeout_connect: float = Field(default=5, gt=0)
-    timeout_read: float = Field(default=120, gt=0)
+    timeout_connect: float = Field(default=5, gt=0, allow_inf_nan=False)
+    timeout_read: float = Field(default=120, gt=0, allow_inf_nan=False)
     tls_verify: bool = True
-    temperature: float = Field(default=0, ge=0, le=2)
+    temperature: float = Field(default=0, ge=0, le=2, allow_inf_nan=False)
     seed: int = Field(default=42, ge=0)
     max_output_tokens: int = Field(default=1024, ge=1)
 
@@ -105,6 +105,13 @@ class Settings(BaseSettings):
             _HTTP_URL.validate_python(value)
         except ValidationError:
             raise ValueError("not an http(s) URL") from None
+        return value
+
+    @field_validator("model")
+    @classmethod
+    def _require_model_name(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("blank model name")
         return value
 
     @classmethod

@@ -4,9 +4,10 @@ import os
 import traceback
 from pathlib import Path
 
+import pydantic
 import pytest
 
-from diff_analyzer.config import load_settings
+from diff_analyzer.config import Settings, load_settings
 from diff_analyzer.errors import ConfigurationError, ErrorCode
 
 SENTINEL = "sk-SENTINEL-9f3a"
@@ -120,6 +121,50 @@ def test_range_boundaries_are_accepted() -> None:
     assert settings.temperature == 2
     assert settings.seed == 0
     assert settings.max_output_tokens == 1
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "LLM_TIMEOUT_CONNECT=inf",
+        "LLM_TIMEOUT_CONNECT=-inf",
+        "LLM_TIMEOUT_CONNECT=nan",
+        "LLM_TIMEOUT_CONNECT=1e400",
+        "LLM_TIMEOUT_READ=inf",
+        "LLM_TIMEOUT_READ=-inf",
+        "LLM_TIMEOUT_READ=nan",
+        "LLM_TIMEOUT_READ=1e400",
+        "LLM_TEMPERATURE=inf",
+        "LLM_TEMPERATURE=-inf",
+        "LLM_TEMPERATURE=nan",
+        "LLM_TEMPERATURE=1e400",
+    ],
+)
+def test_non_finite_number_is_rejected_naming_key_without_value(line: str) -> None:
+    key, value = line.split("=", 1)
+
+    err = load_error("LLM_MODEL=modelo:teste\n" + line + "\n")
+
+    assert err.code is ErrorCode.ENV_INVALID_CONFIG
+    assert key in str(err)
+    assert value not in str(err)
+
+
+@pytest.mark.parametrize("line", ['LLM_MODEL="   "', "LLM_MODEL='\t'", 'LLM_MODEL=" \t "'])
+def test_blank_model_is_rejected_naming_key_without_value(line: str) -> None:
+    err = load_error(line + "\n")
+
+    assert err.code is ErrorCode.ENV_INVALID_CONFIG
+    assert str(err) == (
+        "Configuração inválida no .env: LLM_MODEL (informe o nome do modelo do provedor)."
+    )
+
+
+def test_blank_model_is_rejected_before_any_request() -> None:
+    with pytest.raises(pydantic.ValidationError) as excinfo:
+        Settings(model="   ")
+
+    assert [error["loc"] for error in excinfo.value.errors()] == [("model",)]
 
 
 def test_base_url_is_kept_as_written() -> None:
