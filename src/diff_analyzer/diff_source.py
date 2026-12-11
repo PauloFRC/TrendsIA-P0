@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -107,6 +108,18 @@ GitMode = WorkingTree | Staged | Commit | Range
 OnEncodingReplacement = Callable[[], None]
 _DEFAULT_MODE = WorkingTree()
 _INVALID_DIFF_MESSAGE = "O conteúdo não é um diff unificado. Use um .diff ou repositório git."
+# Characters a reader cannot see, so instructions can ride along in them.
+_HIDDEN_RANGES = (
+    (0xE0000, 0xE007F),  # Unicode tag characters
+    (0x200B, 0x200D),  # zero-width space, non-joiner and joiner
+    (0x2060, 0x2060),  # word joiner
+    (0xFEFF, 0xFEFF),  # byte order mark, also a zero-width no-break space
+    (0x202A, 0x202E),  # bidi embedding and override controls
+    (0x2066, 0x2069),  # bidi isolate controls
+)
+_HIDDEN_CHARACTERS = re.compile(
+    "[" + "".join(f"\\U{low:08X}-\\U{high:08X}" for low, high in _HIDDEN_RANGES) + "]"
+)
 
 
 def read_diff(
@@ -141,6 +154,18 @@ def validate_diff(diff: str) -> str:
     if not patch:
         raise InputError(_INVALID_DIFF_MESSAGE, code=ErrorCode.INVALID_DIFF_FORMAT)
     return _strip_binary_patches(diff, patch)
+
+
+def replace_hidden_characters(diff: str) -> tuple[str, int]:
+    """Replace invisible characters of `diff` with `<U+XXXX>` and return how many there were."""
+    count = 0
+
+    def placeholder(match: re.Match[str]) -> str:
+        nonlocal count
+        count += 1
+        return f"<U+{ord(match.group()):04X}>"
+
+    return _HIDDEN_CHARACTERS.sub(placeholder, diff), count
 
 
 def _decode_diff(raw: bytes, on_encoding_replacement: OnEncodingReplacement | None) -> str:

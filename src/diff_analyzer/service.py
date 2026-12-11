@@ -2,6 +2,7 @@
 
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from diff_analyzer.diff_source import (
@@ -9,6 +10,7 @@ from diff_analyzer.diff_source import (
     OnEncodingReplacement,
     WorkingTree,
     read_diff,
+    replace_hidden_characters,
     validate_diff,
 )
 from diff_analyzer.errors import ErrorCode, InputError
@@ -16,6 +18,8 @@ from diff_analyzer.llm_client import LLMClient, LLMResponse
 from diff_analyzer.prompt import DefaultPrompt, PromptSource, build_messages, resolve_prompt
 
 logger = logging.getLogger(__name__)
+
+OnHiddenCharacters = Callable[[int], None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +34,7 @@ def analyze(
     client: LLMClient,
     *,
     on_encoding_replacement: OnEncodingReplacement | None = None,
+    on_hidden_characters: OnHiddenCharacters | None = None,
 ) -> LLMResponse:
     """Send the diff and prompt of `request` to `client` and return its answer."""
     replaced = False
@@ -43,9 +48,14 @@ def analyze(
         raise InputError("O diff está vazio; não há nada para analisar.", code=ErrorCode.EMPTY_DIFF)
     diff = validate_diff(diff)
     logger.debug("diff: %d characters, %d bytes", len(diff), len(diff.encode("utf-8")))
+    diff, hidden = replace_hidden_characters(diff)
     prompt = resolve_prompt(request.prompt)
     if replaced and on_encoding_replacement is not None:
         on_encoding_replacement()
+    if hidden:
+        logger.debug("diff: %d invisible characters replaced", hidden)
+        if on_hidden_characters is not None:
+            on_hidden_characters(hidden)
     started = time.monotonic()
     response = client.complete(build_messages(prompt, diff))
     logger.debug(

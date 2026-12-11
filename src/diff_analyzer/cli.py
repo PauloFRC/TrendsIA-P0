@@ -99,7 +99,12 @@ def _run(args: argparse.Namespace, client_factory: ClientFactory) -> int:
             "Aviso: a verificação do certificado TLS está desligada (LLM_TLS_VERIFY=false).\n"
         )
     client = client_factory(settings, on_retry=_warn_retry)
-    response = analyze(request, client, on_encoding_replacement=_warn_encoding)
+    response = analyze(
+        request,
+        client,
+        on_encoding_replacement=_warn_encoding,
+        on_hidden_characters=_warn_hidden_characters,
+    )
     _print_answer(response)
     return 0
 
@@ -141,6 +146,18 @@ def _write_frames(exc: BaseException) -> None:
 
 def _warn_encoding() -> None:
     sys.stderr.write("Aviso: o diff contém bytes inválidos em UTF-8 que foram substituídos.\n")
+
+
+def _warn_hidden_characters(count: int) -> None:
+    if count == 1:
+        sys.stderr.write(
+            "Aviso: o diff contém 1 caractere invisível e foi enviado ao modelo como <U+XXXX>.\n"
+        )
+        return
+    sys.stderr.write(
+        f"Aviso: o diff contém {count} caracteres invisíveis; "
+        "eles foram enviados ao modelo como <U+XXXX>.\n"
+    )
 
 
 def _warn_retry(event: RetryEvent) -> None:

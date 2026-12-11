@@ -34,7 +34,10 @@ Em andamento.
 
 ### Avançado (`p0-avancado`)
 
-Não iniciado. Planejado: bloqueio de segredos no diff, proteção contra injeção de prompt, suítes E2E.
+Em andamento.
+
+- Servidor HTTP para os testes e suíte ponta a ponta.
+- Injeção de prompt tratada, incluindo benchmark.
 
 ## Decisões principais
 
@@ -45,6 +48,7 @@ Não iniciado. Planejado: bloqueio de segredos no diff, proteção contra injeç
 | Configuração só pelo `.env`, com `LLM_AUTH` explícito (`required` ou `none`) | Ambiente mais `.env`; inferir a autenticação pela URL | Mesma pasta, mesma configuração. Gateways locais podem exigir chave e servidores remotos podem não exigir, então a URL não decide. |
 | Mensagens de erro só com dados da aplicação: número da linha do `.env`, endpoint como esquema, host e porta, nome do modelo, status HTTP | Repassar a mensagem do SDK ou do servidor | Qualquer parte da entrada pode conter um segredo, e as mensagens vão para logs e capturas de tela. |
 | Validação: `validate.sh` antes de cada commit (lockfile, ruff, mypy, pytest com cobertura acima de 90%, gitleaks) | pre-commit ou serviço de CI | Um só comando local, sem serviço externo. |
+| Injeção de prompt: marcações com token aleatório por chamada, frase de dados fixa em toda chamada e caracteres invisíveis trocados por `<U+XXXX>` | Delimitadores fixos `<diff>`/`</diff>`, pedir no prompt padrão que o modelo ignore instruções | Um `</diff>` escrito no diff fechava o bloco e o que vinha depois podia ser lido como instrução, tags Unicode, caracteres de largura zero e controles de direção de texto levavam instruções que a pessoa não vê. |
 
 ## Testes e resultados
 
@@ -69,7 +73,7 @@ Validação completa sobre `e8ec19f` (2026-12-04). As execuções com LLM real f
 | Erro do LLM | Modelo inexistente (404) e contexto excedido (400) | Exit 7 | Exit 7, mensagem de contexto |
 | Resposta vazia (simulado) | LLM responde com texto vazio | Exit 7, nada no stdout | Exit 7: `O LLM retornou uma resposta vazia para o modelo ...` |
 | Interrupção (simulado) | Ctrl+C durante a chamada | Exit 130, sem traceback | Exit 130: `Interrompido pelo usuário.` |
-| Validação completa | `./scripts/validate.sh` | Todos os gates passam | 373 testes em 10,5 s, cobertura 99,35% |
+| Validação completa | `./scripts/validate.sh` | Todos os gates passam | 470 testes em 9,7 s, cobertura 99,39% |
 
 ## Falhas e limitações
 
@@ -131,4 +135,4 @@ Embora o projeto seja uma ideia bem simples, para atingir um nível de qualidade
 Segurança de informações sensíveis, visto que primeiramente acreditava que usando somente .env as informações estariam seguras, mas pesquisando mais a fundo vi como havia outras práticas importantes de segurança, como evitar mensagens de erro automáticas sem validação e uso de Gitleaks.
 
 - **Aspecto que ainda precisa ser aprimorado:**
-Um dos principais problemas é em relação a limite de contexto do servidor e possibilidade de prompt-injection. Atualmente não há como detectar quando o servidor corta um diff maior que o contexto sem avisar, nem técnicas mais robustas para ajudar a evitar prompt-injection, embora provavelmente não seja possível resolvê-lo 100%.
+Um dos principais problemas é em relação a limite de contexto do servidor e possibilidade de prompt-injection. Atualmente não há como detectar quando o servidor corta um diff maior que o contexto sem avisar. Para a injeção de prompt, a CLI agora envolve o diff em marcações com token aleatório, acrescenta uma regra de dados a toda chamada e troca caracteres invisíveis por `<U+XXXX>`, mas isso não resolve o problema: um diff ainda pode produzir uma revisão plausível e falsa.

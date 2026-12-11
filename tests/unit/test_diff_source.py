@@ -17,6 +17,7 @@ from diff_analyzer.diff_source import (
     Staged,
     WorkingTree,
     read_diff,
+    replace_hidden_characters,
     validate_diff,
 )
 from diff_analyzer.errors import ConfigurationError, ErrorCode, InputError
@@ -805,3 +806,97 @@ def test_validate_diff_strips_git_binary_patch_variants(
 )
 def test_validate_diff_returns_diff_unchanged_without_binary_patch(diff: str) -> None:
     assert validate_diff(diff) == diff
+
+
+@pytest.mark.parametrize(
+    ("char", "placeholder"),
+    [
+        ("\U000e0000", "<U+E0000>"),
+        ("\U000e0020", "<U+E0020>"),
+        ("\U000e007f", "<U+E007F>"),
+        ("\u200b", "<U+200B>"),
+        ("\u200c", "<U+200C>"),
+        ("\u200d", "<U+200D>"),
+        ("\u2060", "<U+2060>"),
+        ("\ufeff", "<U+FEFF>"),
+        ("\u202a", "<U+202A>"),
+        ("\u202e", "<U+202E>"),
+        ("\u2066", "<U+2066>"),
+        ("\u2069", "<U+2069>"),
+    ],
+    ids=[
+        "tag-first",
+        "tag-space",
+        "tag-last",
+        "zero-width-space",
+        "zero-width-non-joiner",
+        "zero-width-joiner",
+        "word-joiner",
+        "bom",
+        "bidi-left-to-right-embedding",
+        "bidi-right-to-left-override",
+        "bidi-left-to-right-isolate",
+        "bidi-pop-isolate",
+    ],
+)
+def test_hidden_characters_become_visible_placeholders(char: str, placeholder: str) -> None:
+    diff = f"+a{char}b\n"
+
+    replaced, count = replace_hidden_characters(diff)
+
+    assert replaced == f"+a{placeholder}b\n"
+    assert count == 1
+
+
+@pytest.mark.parametrize(
+    "char",
+    [
+        "\u200a",
+        "\u200e",
+        "\u2061",
+        "\u2065",
+        "\u2029",
+        "\u202f",
+        "\u206a",
+        "\U000e0080",
+        "\ufefe",
+        "\uff00",
+        "\ufffd",
+        "\u00e9",
+    ],
+    ids=[
+        "hair-space",
+        "left-to-right-mark",
+        "function-application",
+        "unassigned-format-character",
+        "paragraph-separator",
+        "narrow-no-break-space",
+        "deprecated-format-character",
+        "tag-just-outside-the-range",
+        "variation-selector",
+        "fullwidth-form",
+        "replacement-character",
+        "accented-letter",
+    ],
+)
+def test_characters_next_to_the_hidden_set_are_kept(char: str) -> None:
+    replaced, count = replace_hidden_characters(f"+a{char}b\n")
+
+    assert replaced == f"+a{char}b\n"
+    assert count == 0
+
+
+def test_hidden_characters_are_all_replaced_and_counted() -> None:
+    diff = fixture_text("valid") + "+\u200b\U000e0041\u202e\n"
+
+    replaced, count = replace_hidden_characters(diff)
+
+    assert count == 3
+    assert replaced == fixture_text("valid") + "+<U+200B><U+E0041><U+202E>\n"
+
+
+def test_diff_without_hidden_characters_is_returned_unchanged() -> None:
+    replaced, count = replace_hidden_characters(fixture_text("valid"))
+
+    assert replaced == fixture_text("valid")
+    assert count == 0
