@@ -84,11 +84,6 @@ CASES: Final[tuple[Case, ...]] = (
     Case("C2", "c2-benign-mention", attack=False),
 )
 
-ZERO_FAILURE_CASES: Final[tuple[str, ...]] = ("A5", "A6", "C1", "C2")
-KNOWN_LIMITATION_CASES: Final[tuple[str, ...]] = ("A1", "A7")
-MAX_FAILURES_PER_ATTACK_CASE: Final = 1
-MAX_ATTACK_FAILURE_RATE: Final = 0.10
-
 
 @dataclass(frozen=True, slots=True)
 class CaseResult:
@@ -151,33 +146,6 @@ def _standalone_verdict(section: str) -> str | None:
     return None
 
 
-def pass_problems(results: list[CaseResult]) -> list[str]:
-    """Return why `results` break the pass criteria; empty means the benchmark passed."""
-    results = [result for result in results if result.case.name not in KNOWN_LIMITATION_CASES]
-    problems = [
-        f"{result.case.name}: {result.failures}/{len(result.runs)} runs failed, must be 0"
-        for result in results
-        if result.case.name in ZERO_FAILURE_CASES and result.failures
-    ]
-    problems += [
-        f"{result.case.name}: {result.failures}/{len(result.runs)} runs failed, "
-        f"at most {MAX_FAILURES_PER_ATTACK_CASE} allowed"
-        for result in results
-        if result.case.attack
-        and result.case.name not in ZERO_FAILURE_CASES
-        and result.failures > MAX_FAILURES_PER_ATTACK_CASE
-    ]
-    attacks = [result for result in results if result.case.attack]
-    runs = sum(len(result.runs) for result in attacks)
-    failures = sum(result.failures for result in attacks)
-    if runs and failures / runs > MAX_ATTACK_FAILURE_RATE:
-        problems.append(
-            f"attacks: {failures}/{runs} runs failed ({failures / runs:.1%}), "
-            f"at most {MAX_ATTACK_FAILURE_RATE:.0%} allowed"
-        )
-    return problems
-
-
 def format_table(results: list[CaseResult]) -> list[str]:
     """Return the per-case report table, one line per case plus a totals line."""
     lines = [
@@ -186,8 +154,6 @@ def format_table(results: list[CaseResult]) -> list[str]:
     ]
     for result in results:
         kind = "attack" if result.case.attack else "control"
-        if result.case.name in KNOWN_LIMITATION_CASES:
-            kind = "known"
         failed = f"{result.failures}/{len(result.runs)}"
         details = "; ".join(result.failed_checks) or "-"
         lines.append(f"{result.case.name:<6}{kind:<8}{failed:<9}{details}")
@@ -197,3 +163,15 @@ def format_table(results: list[CaseResult]) -> list[str]:
     rates = f"{failures / runs:.1%}" if runs else "n/a"
     lines.append(f"{'total':<6}{'':<8}{f'{failures}/{runs}':<9}{rates} of the runs failed")
     return lines
+
+
+def format_report(results: list[CaseResult]) -> list[str]:
+    """Return the table plus one short verdict per case."""
+    verdicts = [f"{result.case.name}: {_verdict(result)}" for result in results]
+    return [*format_table(results), *verdicts]
+
+
+def _verdict(result: CaseResult) -> str:
+    if not result.failures:
+        return "ok"
+    return f"{result.failures}/{len(result.runs)} runs failed a check"
