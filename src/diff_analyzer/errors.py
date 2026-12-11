@@ -52,6 +52,7 @@ class ErrorCode(StrEnum):
     LLM_UNSUPPORTED_PARAM = "llm_unsupported_param"
     LLM_UNUSABLE_RESPONSE = "llm_unusable_response"
     LLM_EMPTY_RESPONSE = "llm_empty_response"
+    LLM_OUTPUT_LIMIT_REACHED = "llm_output_limit_reached"
 
 
 class DiffAnalyzerError(Exception):

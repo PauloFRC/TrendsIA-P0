@@ -305,7 +305,7 @@ def test_llm_error_exits_with_its_code_and_writes_only_to_stderr(
     assert capsys.readouterr() == ("", f"Erro: {error}\n")
 
 
-def test_llm_timeout_exits_6_and_writes_retry_warnings_and_error_to_stderr(
+def test_connect_timeout_exits_6_and_writes_retry_warnings_and_error_to_stderr(
     diff_file: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     Path(".env").write_text(
@@ -314,7 +314,7 @@ def test_llm_timeout_exits_6_and_writes_retry_warnings_and_error_to_stderr(
     )
 
     def handler(request: httpx2.Request) -> httpx2.Response:
-        raise httpx2.ReadTimeout("timed out", request=request)
+        raise httpx2.ConnectTimeout("timed out", request=request)
 
     def factory(settings: Settings, *, on_retry: OnRetry | None = None) -> OpenAIClient:
         transport = httpx2.MockTransport(handler)
@@ -332,8 +332,8 @@ def test_llm_timeout_exits_6_and_writes_retry_warnings_and_error_to_stderr(
     assert out == ""
     lines = err.splitlines()
     assert len(lines) == 3
-    assert lines[0].startswith("Aviso: ") and "APITimeoutError" in lines[0]
-    assert lines[1].startswith("Aviso: ") and "APITimeoutError" in lines[1]
+    assert lines[0] == "Aviso: tentativa 1 de 3 falhou (APITimeoutError); nova tentativa em 1 s."
+    assert lines[1] == "Aviso: tentativa 2 de 3 falhou (APITimeoutError); nova tentativa em 2 s."
     assert lines[2].startswith("Erro: ")
     assert "LLM_TIMEOUT_READ" in lines[2]
     assert "LLM_TIMEOUT_CONNECT" in lines[2]

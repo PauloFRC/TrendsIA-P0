@@ -112,8 +112,8 @@ def unavailable_error(cli: CliRunner, status: int) -> str:
 
 def retry_warnings(reason: str) -> str:
     return (
-        f"Aviso: tentativa 1 de 2 falhou ({reason}); nova tentativa em 1 s.\n"
-        f"Aviso: tentativa 2 de 2 falhou ({reason}); nova tentativa em 2 s.\n"
+        f"Aviso: tentativa 1 de 3 falhou ({reason}); nova tentativa em 1 s.\n"
+        f"Aviso: tentativa 2 de 3 falhou ({reason}); nova tentativa em 2 s.\n"
     )
 
 
@@ -242,6 +242,24 @@ def test_empty_answer_exits_7(cli: CliRunner, sentinels: Sentinels) -> None:
     sentinels.leak_check(result.output)
 
 
+def test_answer_at_the_output_limit_without_content_exits_7(
+    cli: CliRunner, sentinels: Sentinels
+) -> None:
+    cli.write_env()
+    cli.stub.enqueue(success(None, finish_reason="length"))
+
+    result = cli.run(str(VALID_DIFF))
+
+    assert result.code == LLMResponseError.exit_code
+    assert result.stdout == ""
+    assert result.stderr == (
+        f"Erro: O modelo {cli.model} atingiu o limite de tokens antes de produzir uma resposta. "
+        "Aumente LLM_MAX_OUTPUT_TOKENS no .env.\n"
+    )
+    assert len(cli.stub.requests) == 1
+    sentinels.leak_check(result.output)
+
+
 @pytest.mark.parametrize(
     ("status", "exit_code", "message"),
     NO_RETRY_CASES,
@@ -262,7 +280,7 @@ def test_http_error_outside_the_retry_set_is_requested_once(
     sentinels.leak_check(result.output)
 
 
-@pytest.mark.parametrize("status", [400, 409])
+@pytest.mark.parametrize("status", [400, 408, 409])
 def test_should_retry_header_outside_the_retry_set_is_ignored(
     cli: CliRunner, sentinels: Sentinels, status: int
 ) -> None:
@@ -379,16 +397,15 @@ def test_connection_refused_exits_6(cli: CliRunner, sentinels: Sentinels, refuse
 
 def test_read_timeout_uses_llm_timeout_read(cli: CliRunner, sentinels: Sentinels) -> None:
     cli.write_env(timeout_read=SHORT_TIMEOUT)
-    cli.stub.enqueue(*(success(delay=STUB_DELAY) for _ in range(3)))
+    cli.stub.enqueue(success(delay=STUB_DELAY))
 
     result = cli.run(str(VALID_DIFF))
 
     assert result.code == LLMUnreachableError.exit_code
     assert result.stdout == ""
-    assert result.stderr == retry_warnings("APITimeoutError") + expected_error(TIMEOUT_MESSAGE, cli)
-    assert len(cli.stub.requests) == 3
-    assert_gaps(cli.stub.requests, (1.0 + SHORT_TIMEOUT, 2.0 + SHORT_TIMEOUT))
-    assert_duration(result.duration, 3 * SHORT_TIMEOUT + BACKOFF_SECONDS)
+    assert result.stderr == expected_error(TIMEOUT_MESSAGE, cli)
+    assert len(cli.stub.requests) == 1
+    assert_duration(result.duration, SHORT_TIMEOUT)
     sentinels.leak_check(result.output)
 
 

@@ -26,6 +26,12 @@ _NO_AUTH_KEY = "unused"
 _MAX_RETRIES = 2
 _BACKOFF_SECONDS = (1, 2)
 
+_RETRYABLE_TIMEOUTS: tuple[type[httpx2.TimeoutException], ...] = (
+    httpx2.ConnectTimeout,
+    httpx2.WriteTimeout,
+    httpx2.PoolTimeout,
+)
+
 _PARAM_SETTINGS = {
     "temperature": "LLM_TEMPERATURE",
     "seed": "LLM_SEED",
@@ -35,10 +41,10 @@ _PARAM_SETTINGS = {
 
 @dataclass(frozen=True, slots=True)
 class RetryEvent:
-    """Details of a retryable LLM failure."""
+    """Details of a retryable LLM failure: the failed attempt and how many there are."""
 
     attempt: int
-    max_retries: int
+    total_attempts: int
     reason: str
     delay_seconds: float
 
@@ -120,10 +126,7 @@ class OpenAIClient:
         if not isinstance(content, str | None):
             raise _unusable_response(settings.model) from None
         if content is None or not content.strip():
-            raise LLMResponseError(
-                f"O LLM retornou uma resposta vazia para o modelo {settings.model}.",
-                code=ErrorCode.LLM_EMPTY_RESPONSE,
-            ) from None
+            raise _empty_answer(settings.model, finish_reason) from None
         return LLMResponse(content, finish_reason)
 
     def _create_completion(
@@ -150,7 +153,9 @@ class OpenAIClient:
                     raise _request_error(settings, exc) from None
                 delay = _BACKOFF_SECONDS[attempt]
                 if self._on_retry is not None:
-                    self._on_retry(RetryEvent(attempt + 1, _MAX_RETRIES, reason, delay))
+                    failed_attempt = attempt + 1
+                    event = RetryEvent(failed_attempt, _MAX_RETRIES + 1, reason, delay)
+                    self._on_retry(event)
                 self._sleep(delay)
                 attempt += 1
             except openai.OpenAIError as exc:
@@ -163,6 +168,13 @@ def _retry_reason(exc: openai.APIConnectionError | openai.APIStatusError) -> str
     if isinstance(exc, openai.APIStatusError):
         retryable = exc.status_code == 429 or exc.status_code >= 500
         return f"HTTP {exc.status_code}" if retryable else None
+    # Only a timeout that stops the request before the endpoint can answer is retried: a read
+    # timeout means the endpoint already has the request, so a retry repeats the work and the
+    # wait. An unrecognised cause is treated the same way, since the request may be in flight.
+    if isinstance(exc, openai.APITimeoutError) and not isinstance(
+        exc.__cause__, _RETRYABLE_TIMEOUTS
+    ):
+        return None
     return type(exc).__name__
 
 
@@ -247,4 +259,17 @@ def _unusable_response(model: str) -> LLMResponseError:
     return LLMResponseError(
         f"O LLM retornou uma resposta sem conteúdo utilizável para o modelo {model}.",
         code=ErrorCode.LLM_UNUSABLE_RESPONSE,
+    )
+
+
+def _empty_answer(model: str, finish_reason: str | None) -> LLMResponseError:
+    if finish_reason == "length":
+        return LLMResponseError(
+            f"O modelo {model} atingiu o limite de tokens antes de produzir uma resposta. "
+            "Aumente LLM_MAX_OUTPUT_TOKENS no .env.",
+            code=ErrorCode.LLM_OUTPUT_LIMIT_REACHED,
+        )
+    return LLMResponseError(
+        f"O LLM retornou uma resposta vazia para o modelo {model}.",
+        code=ErrorCode.LLM_EMPTY_RESPONSE,
     )

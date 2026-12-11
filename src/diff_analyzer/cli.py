@@ -151,7 +151,7 @@ def _warn_encoding() -> None:
 def _warn_hidden_characters(count: int) -> None:
     if count == 1:
         sys.stderr.write(
-            "Aviso: o diff contém 1 caractere invisível e foi enviado ao modelo como <U+XXXX>.\n"
+            "Aviso: o diff contém 1 caractere invisível; ele foi enviado ao modelo como <U+XXXX>.\n"
         )
         return
     sys.stderr.write(
@@ -162,7 +162,7 @@ def _warn_hidden_characters(count: int) -> None:
 
 def _warn_retry(event: RetryEvent) -> None:
     sys.stderr.write(
-        f"Aviso: tentativa {event.attempt} de {event.max_retries} falhou ({event.reason}); "
+        f"Aviso: tentativa {event.attempt} de {event.total_attempts} falhou ({event.reason}); "
         f"nova tentativa em {event.delay_seconds:g} s.\n"
     )
 
