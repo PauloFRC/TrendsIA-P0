@@ -2,6 +2,7 @@
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -56,6 +57,48 @@ class RunResult:
 
 
 @dataclass(frozen=True, slots=True)
+class SpawnedRun:
+    """A run still in flight, so the test can signal the command before it finishes."""
+
+    process: subprocess.Popen[str]
+    started: float
+    timeout: float
+
+    def __enter__(self) -> "SpawnedRun":
+        return self
+
+    def __exit__(self, *_exc_info: object) -> None:
+        self.close()
+
+    @property
+    def exited(self) -> bool:
+        """Whether the command has already finished."""
+        return self.process.poll() is not None
+
+    def interrupt(self) -> None:
+        """Send SIGINT, the signal a terminal sends on Ctrl+C."""
+        self.process.send_signal(signal.SIGINT)
+
+    def wait(self) -> RunResult:
+        """Wait for the end of the run and return its exit code, streams and duration."""
+        try:
+            stdout, stderr = self.process.communicate(timeout=self.timeout)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.communicate()
+            pytest.fail(f"the command did not finish within {self.timeout} s")
+        code = self.process.returncode
+        assert code is not None
+        return RunResult(code, stdout, stderr, time.monotonic() - self.started)
+
+    def close(self) -> None:
+        """Kill and reap the command, so a test that fails early leaves no child behind."""
+        if not self.exited:
+            self.process.kill()
+        self.process.communicate()
+
+
+@dataclass(frozen=True, slots=True)
 class Sentinels:
     """The secrets the suite plants and then looks for in the output."""
 
@@ -106,8 +149,9 @@ def duration_window(expected: float) -> tuple[float, float]:
 class CliRunner:
     """The installed command, run from one temporary directory holding the `.env`.
 
-    `stub` is the server the hermetic suite points the command at. `env_file`, `env`
-    and `run_timeout` replace the hermetic `.env` source, environment and timeout.
+    `stub` is the server the hermetic suite points the command at. `env_file`, `env`,
+    `env_extra` and `run_timeout` replace the hermetic `.env` source, environment,
+    extra environment variables and timeout.
     """
 
     def __init__(
@@ -117,6 +161,7 @@ class CliRunner:
         *,
         env_file: Path | None = None,
         env: Mapping[str, str] | None = None,
+        env_extra: Mapping[str, str] | None = None,
         run_timeout: float = RUN_TIMEOUT,
     ) -> None:
         self.directory = directory
@@ -126,6 +171,7 @@ class CliRunner:
         self._stub = stub
         self._env_file = env_file
         self._given_env = env
+        self._extra_env = env_extra
 
     @property
     def stub(self) -> StubServer:
@@ -138,17 +184,23 @@ class CliRunner:
         self,
         *,
         base_url: str | None = None,
-        timeout_read: float | None = None,
-        timeout_connect: float | None = None,
+        auth: str = "required",
+        api_key: str | None = None,
+        timeout_read: float | str | None = None,
+        timeout_connect: float | str | None = None,
     ) -> None:
-        """Write the `.env` that points the command at `base_url` and record its endpoint."""
+        """Write the `.env` that points the command at `base_url` and record its endpoint.
+
+        `api_key` defaults to the sentinel and `timeout_read`/`timeout_connect` also
+        accept raw text, so a test can plant a value the settings must reject.
+        """
         url = self.stub.base_url if base_url is None else base_url
         self.endpoint = safe_url(url)
         lines = [
             f"LLM_BASE_URL={url}",
             f"LLM_MODEL={self.model}",
-            "LLM_AUTH=required",
-            f"LLM_API_KEY={API_KEY_SENTINEL}",
+            f"LLM_AUTH={auth}",
+            f"LLM_API_KEY={API_KEY_SENTINEL if api_key is None else api_key}",
         ]
         if timeout_read is not None:
             lines.append(f"LLM_TIMEOUT_READ={timeout_read}")
@@ -167,20 +219,22 @@ class CliRunner:
 
     def run(self, *args: str) -> RunResult:
         """Run the command with `args` and return what it printed and how long it took."""
+        return self.spawn(*args).wait()
+
+    def spawn(self, *args: str) -> SpawnedRun:
+        """Start the command without waiting for it, so the caller can signal it."""
         started = time.monotonic()
-        completed = subprocess.run(  # noqa: S603
+        process = subprocess.Popen(  # noqa: S603
             [str(self._command()), *args],
             cwd=self.directory,
             env=self._environment(),
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=self._run_timeout,
-            check=False,
         )
-        duration = time.monotonic() - started
-        return RunResult(completed.returncode, completed.stdout, completed.stderr, duration)
+        return SpawnedRun(process, started, self._run_timeout)
 
     def make_repo(self) -> GitRepo:
         """Build the repository whose four git modes give four different diffs."""
@@ -214,15 +268,18 @@ class CliRunner:
 
     def _environment(self) -> dict[str, str]:
         if self._given_env is not None:
-            return dict(self._given_env)
-        # No proxy, OPENAI_*, LLM_* or GIT_* inherited from the shell.
-        return {
-            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-            "HOME": str(self.directory),
-            "LANG": "C.UTF-8",
-            "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_CONFIG_NOSYSTEM": "1",
-        }
+            environment = dict(self._given_env)
+        else:
+            # No proxy, OPENAI_*, LLM_* or GIT_* inherited from the shell.
+            environment = {
+                "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+                "HOME": str(self.directory),
+                "LANG": "C.UTF-8",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_CONFIG_NOSYSTEM": "1",
+            }
+        environment.update(self._extra_env or {})
+        return environment
 
     def _append(self, app: Path, line: str) -> None:
         with app.open("a", encoding="utf-8") as handle:
