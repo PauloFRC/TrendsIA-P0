@@ -1,0 +1,4 @@
+Lista de compras:
+- arroz
+- feijão
+- café

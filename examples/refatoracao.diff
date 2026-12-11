@@ -1,0 +1,89 @@
+diff --git a/app/cart.py b/app/cart.py
+index 7c42840..2faaca0 100644
+--- a/app/cart.py
++++ b/app/cart.py
+@@ -1,12 +1,11 @@
+ """Shopping cart."""
+ 
+-from app.legacy_utils import to_float
+-from app.pricing import format_price, with_tax
++from app.money import format_brl, with_tax
+ 
+ 
+ def cart_total(items):
+-    subtotal = sum(to_float(item["price"]) * item["qty"] for item in items)
+-    return format_price(with_tax(subtotal))
++    subtotal = sum(item["price_cents"] * item["qty"] for item in items)
++    return format_brl(with_tax(subtotal))
+ 
+ 
+ def is_empty(items):
+diff --git a/app/checkout.py b/app/checkout.py
+index 1b55ba6..60d3245 100644
+--- a/app/checkout.py
++++ b/app/checkout.py
+@@ -1,6 +1,6 @@
+ """Checkout flow."""
+ 
+-from app.pricing import with_tax
++from app.legacy_utils import to_float
+ 
+ 
+ def charge(card, amount):
+diff --git a/app/legacy_utils.py b/app/legacy_utils.py
+deleted file mode 100644
+index e0114d5..0000000
+--- a/app/legacy_utils.py
++++ /dev/null
+@@ -1,5 +0,0 @@
+-"""Old helpers kept for compatibility."""
+-
+-
+-def to_float(value):
+-    return float(value.replace(",", "."))
+diff --git a/app/money.py b/app/money.py
+new file mode 100644
+index 0000000..67b6494
+--- /dev/null
++++ b/app/money.py
+@@ -0,0 +1,10 @@
++"""Money helpers that work in integer cents."""
++
++
++def with_tax(cents: int, rate: float = 0.1) -> int:
++    return round(cents * (1 + rate))
++
++
++def format_brl(cents: int) -> str:
++    reais, rest = divmod(cents, 100)
++    return f"R$ {reais},{rest:02d}"
+diff --git a/app/pricing.py b/app/pricing.py
+deleted file mode 100644
+index 2e26161..0000000
+--- a/app/pricing.py
++++ /dev/null
+@@ -1,9 +0,0 @@
+-"""Price helpers."""
+-
+-
+-def with_tax(price, rate=0.1):
+-    return price * (1 + rate)
+-
+-
+-def format_price(price):
+-    return "R$ " + str(round(price, 2))
+diff --git a/tests/test_money.py b/tests/test_money.py
+new file mode 100644
+index 0000000..2c01684
+--- /dev/null
++++ b/tests/test_money.py
+@@ -0,0 +1,9 @@
++from app.money import format_brl, with_tax
++
++
++def test_with_tax_rounds_to_cents():
++    assert with_tax(1000) == 1100
++
++
++def test_format_brl():
++    assert format_brl(123456) == "R$ 1234,56"
