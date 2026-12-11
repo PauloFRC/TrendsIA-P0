@@ -134,6 +134,7 @@ A imagem e o `.tar` contêm a chave de `.env.container`: não os compartilhe.
 ```bash
 uv run --frozen pytest            # suíte padrão, em série
 uv run --frozen pytest tests/e2e  # só os testes ponta a ponta
+uv run --frozen pytest -m live    # só os testes com LLM real (usa o .env)
 ./scripts/validate.sh             # todas as verificações: testes unitários e ponta a ponta
 ./scripts/validate.sh --unit      # todas as verificações, só os testes unitários
 ./scripts/validate.sh --deep      # o comando sem flag e também os testes com LLM real

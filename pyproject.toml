@@ -35,6 +35,8 @@ select = ["E", "W", "F", "I", "B", "UP", "SIM", "S", "RUF"]
 strict = true
 files = ["src", "tests"]
 plugins = ["pydantic.mypy"]
+explicit_package_bases = true
+mypy_path = ["src", "tests"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

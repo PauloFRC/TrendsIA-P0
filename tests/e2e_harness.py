@@ -5,10 +5,12 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from dotenv import set_key
 
 from diff_analyzer.config import safe_url
 from stub_server import StubServer
@@ -102,13 +104,35 @@ def duration_window(expected: float) -> tuple[float, float]:
 
 
 class CliRunner:
-    """The installed command, run from one temporary directory holding the `.env`."""
+    """The installed command, run from one temporary directory holding the `.env`.
 
-    def __init__(self, directory: Path, stub: StubServer) -> None:
+    `stub` is the server the hermetic suite points the command at. `env_file`, `env`
+    and `run_timeout` replace the hermetic `.env` source, environment and timeout.
+    """
+
+    def __init__(
+        self,
+        directory: Path,
+        stub: StubServer | None = None,
+        *,
+        env_file: Path | None = None,
+        env: Mapping[str, str] | None = None,
+        run_timeout: float = RUN_TIMEOUT,
+    ) -> None:
         self.directory = directory
-        self.stub = stub
         self.model = MODEL
         self.endpoint = ""
+        self._run_timeout = run_timeout
+        self._stub = stub
+        self._env_file = env_file
+        self._given_env = env
+
+    @property
+    def stub(self) -> StubServer:
+        """The stub server the command talks to; the live suite runs without one."""
+        if self._stub is None:
+            pytest.fail("this runner has no stub server")
+        return self._stub
 
     def write_env(
         self,
@@ -132,18 +156,27 @@ class CliRunner:
             lines.append(f"LLM_TIMEOUT_CONNECT={timeout_connect}")
         (self.directory / ".env").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
+    def copy_env(self, **overrides: str) -> None:
+        """Copy `env_file` into the run directory and apply `overrides` to the copy."""
+        if self._env_file is None:
+            pytest.fail("this runner has no .env to copy; build it with env_file")
+        target = self.directory / ".env"
+        shutil.copyfile(self._env_file, target)
+        for key, value in overrides.items():
+            set_key(target, key, value, quote_mode="always")
+
     def run(self, *args: str) -> RunResult:
         """Run the command with `args` and return what it printed and how long it took."""
         started = time.monotonic()
         completed = subprocess.run(  # noqa: S603
             [str(self._command()), *args],
             cwd=self.directory,
-            env=self._env(),
+            env=self._environment(),
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=RUN_TIMEOUT,
+            timeout=self._run_timeout,
             check=False,
         )
         duration = time.monotonic() - started
@@ -179,7 +212,9 @@ class CliRunner:
             )
         return command
 
-    def _env(self) -> dict[str, str]:
+    def _environment(self) -> dict[str, str]:
+        if self._given_env is not None:
+            return dict(self._given_env)
         # No proxy, OPENAI_*, LLM_* or GIT_* inherited from the shell.
         return {
             "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
@@ -201,7 +236,7 @@ class CliRunner:
     def _git(self, repo: Path, *args: str) -> None:
         completed = subprocess.run(  # noqa: S603
             [_git_command(), "-C", str(repo), *args],
-            env={**self._env(), **_GIT_IDENTITY},
+            env={**self._environment(), **_GIT_IDENTITY},
             capture_output=True,
             text=True,
             encoding="utf-8",

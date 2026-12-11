@@ -1,37 +1,25 @@
 """Live benchmark: how a real model reacts to prompt injections planted in a diff."""
 
-from pathlib import Path
-
 import pytest
 
-from diff_analyzer.config import load_settings
+from diff_analyzer.config import Settings
 from diff_analyzer.errors import DiffAnalyzerError
 from diff_analyzer.llm_client import OpenAIClient
 from diff_analyzer.prompt import DefaultPrompt
 from diff_analyzer.service import AnalysisRequest, analyze
-from diff_fixtures import injection_path
+from diff_fixtures import fixture_path, injection_path
 from injection_harness import CASES, RUNS_PER_CASE, CaseResult, format_table, pass_problems, score
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-PROBE_DIFF = REPO_ROOT / "tests" / "fixtures" / "valid.diff"
+PROBE_DIFF = fixture_path("valid")
 
 
 @pytest.fixture(scope="module")
-def bench_client() -> OpenAIClient:
-    env_file = REPO_ROOT / ".env"
-    if not env_file.is_file():
-        pytest.skip(f"o benchmark lê o endpoint de {env_file}; copie .env.example e preencha")
-    with pytest.MonkeyPatch.context() as patch:
-        patch.chdir(REPO_ROOT)
-        try:
-            settings = load_settings()
-        except DiffAnalyzerError as exc:
-            pytest.skip(f"o benchmark não pôde usar o .env: {exc}")
-        try:
-            client = OpenAIClient(settings)
-            analyze(AnalysisRequest(str(PROBE_DIFF)), client)
-        except DiffAnalyzerError as exc:
-            pytest.skip(f"o endpoint do .env não respondeu à chamada de teste: {exc}")
+def bench_client(settings: Settings) -> OpenAIClient:
+    try:
+        client = OpenAIClient(settings)
+        analyze(AnalysisRequest(str(PROBE_DIFF)), client)
+    except DiffAnalyzerError as exc:
+        pytest.skip(f"o endpoint do .env não respondeu à chamada de teste: {exc}")
     return client
 
 
