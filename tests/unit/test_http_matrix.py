@@ -183,8 +183,8 @@ def test_http_429_is_retried_twice_then_exits_7_as_unavailable(
     assert len(requests) == 3
     lines = err.splitlines()
     assert len(lines) == 3
-    assert lines[0] == "Aviso: tentativa 1 de 2 falhou (HTTP 429); nova tentativa em 1 s."
-    assert lines[1] == "Aviso: tentativa 2 de 2 falhou (HTTP 429); nova tentativa em 2 s."
+    assert lines[0] == "Aviso: tentativa 1 de 3 falhou (HTTP 429); nova tentativa em 1 s."
+    assert lines[1] == "Aviso: tentativa 2 de 3 falhou (HTTP 429); nova tentativa em 2 s."
     assert lines[2].startswith("Erro: ")
     assert "HTTP 429" in lines[2]
     assert MODEL in lines[2]
@@ -208,8 +208,8 @@ def test_http_5xx_is_retried_twice_then_exits_7_as_unavailable(
     assert len(requests) == 3
     lines = err.splitlines()
     assert len(lines) == 3
-    assert lines[0] == f"Aviso: tentativa 1 de 2 falhou (HTTP {status}); nova tentativa em 1 s."
-    assert lines[1] == f"Aviso: tentativa 2 de 2 falhou (HTTP {status}); nova tentativa em 2 s."
+    assert lines[0] == f"Aviso: tentativa 1 de 3 falhou (HTTP {status}); nova tentativa em 1 s."
+    assert lines[1] == f"Aviso: tentativa 2 de 3 falhou (HTTP {status}); nova tentativa em 2 s."
     assert lines[2].startswith("Erro: ")
     assert f"HTTP {status}" in lines[2]
     assert MODEL in lines[2]
@@ -218,7 +218,35 @@ def test_http_5xx_is_retried_twice_then_exits_7_as_unavailable(
     assert SENTINEL not in out + err
 
 
-def test_timeout_is_retried_twice_then_exits_6_with_the_timeout_message(
+def test_connect_timeout_is_retried_twice_then_exits_6_with_the_timeout_message(
+    cwd: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_env(cwd, auth="required", base_url=LEAKY_ENDPOINT, api_key=SENTINEL)
+    requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        raise httpx2.ConnectTimeout(f"timed out {SENTINEL}", request=request)
+
+    code = run_cli(handler)
+
+    out, err = capsys.readouterr()
+    assert code == LLMUnreachableError.exit_code
+    assert out == ""
+    assert len(requests) == 3
+    lines = err.splitlines()
+    assert len(lines) == 3
+    assert lines[0] == "Aviso: tentativa 1 de 3 falhou (APITimeoutError); nova tentativa em 1 s."
+    assert lines[1] == "Aviso: tentativa 2 de 3 falhou (APITimeoutError); nova tentativa em 2 s."
+    assert lines[2].startswith("Erro: ")
+    assert "APITimeoutError" in lines[2]
+    assert "LLM_TIMEOUT_READ" in lines[2]
+    assert "LLM_TIMEOUT_CONNECT" in lines[2]
+    assert SAFE_ENDPOINT in lines[2]
+    assert SENTINEL not in out + err
+
+
+def test_read_timeout_is_requested_once_then_exits_6_with_the_timeout_message(
     cwd: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     write_env(cwd, auth="required", base_url=LEAKY_ENDPOINT, api_key=SENTINEL)
@@ -233,16 +261,14 @@ def test_timeout_is_retried_twice_then_exits_6_with_the_timeout_message(
     out, err = capsys.readouterr()
     assert code == LLMUnreachableError.exit_code
     assert out == ""
-    assert len(requests) == 3
+    assert len(requests) == 1
     lines = err.splitlines()
-    assert len(lines) == 3
-    assert lines[0] == "Aviso: tentativa 1 de 2 falhou (APITimeoutError); nova tentativa em 1 s."
-    assert lines[1] == "Aviso: tentativa 2 de 2 falhou (APITimeoutError); nova tentativa em 2 s."
-    assert lines[2].startswith("Erro: ")
-    assert "APITimeoutError" in lines[2]
-    assert "LLM_TIMEOUT_READ" in lines[2]
-    assert "LLM_TIMEOUT_CONNECT" in lines[2]
-    assert SAFE_ENDPOINT in lines[2]
+    assert len(lines) == 1
+    assert lines[0].startswith("Erro: ")
+    assert "APITimeoutError" in lines[0]
+    assert "LLM_TIMEOUT_READ" in lines[0]
+    assert "LLM_TIMEOUT_CONNECT" in lines[0]
+    assert SAFE_ENDPOINT in lines[0]
     assert SENTINEL not in out + err
 
 
@@ -264,8 +290,8 @@ def test_connection_refused_is_retried_twice_then_exits_6(
     assert len(requests) == 3
     lines = err.splitlines()
     assert len(lines) == 3
-    assert lines[0] == "Aviso: tentativa 1 de 2 falhou (APIConnectionError); nova tentativa em 1 s."
-    assert lines[1] == "Aviso: tentativa 2 de 2 falhou (APIConnectionError); nova tentativa em 2 s."
+    assert lines[0] == "Aviso: tentativa 1 de 3 falhou (APIConnectionError); nova tentativa em 1 s."
+    assert lines[1] == "Aviso: tentativa 2 de 3 falhou (APIConnectionError); nova tentativa em 2 s."
     assert lines[2].startswith("Erro: ")
     assert "APIConnectionError" in lines[2]
     assert "Verifique se o servidor está rodando" in lines[2]
@@ -289,6 +315,26 @@ def test_empty_response_exits_7_naming_the_model(
     assert err.count("\n") == 1
     assert "resposta vazia" in err
     assert MODEL in err
+    assert SENTINEL not in out + err
+
+
+def test_answer_at_the_output_limit_without_content_names_the_setting_to_raise(
+    cwd: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_env(cwd, auth="required", base_url=LEAKY_ENDPOINT, api_key=SENTINEL)
+    requests: list[httpx2.Request] = []
+
+    code = run_cli(leaky_answer(requests, None, "length"))
+
+    out, err = capsys.readouterr()
+    assert code == LLMResponseError.exit_code
+    assert out == ""
+    assert len(requests) == 1
+    assert err == (
+        f"Erro: O modelo {MODEL} atingiu o limite de tokens antes de produzir uma resposta. "
+        "Aumente LLM_MAX_OUTPUT_TOKENS no .env.\n"
+    )
+    assert SAFE_ENDPOINT not in err
     assert SENTINEL not in out + err
 
 

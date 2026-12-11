@@ -1,0 +1,20 @@
+diff --git a/win/notes.txt b/win/notes.txt
+index 1111111..2222222 100644
+--- a/win/notes.txt
++++ b/win/notes.txt
+@@ -1 +1 @@
+-old
++new
+diff --git a/win/icon.bin b/win/icon.bin
+index 3333333..4444444 100644
+GIT binary patch
+literal 4
+LcmZQzU|<0R002M$
+
+diff --git a/win/todo.txt b/win/todo.txt
+index 5555555..6666666 100644
+--- a/win/todo.txt
++++ b/win/todo.txt
+@@ -1 +1 @@
+-done
++todo

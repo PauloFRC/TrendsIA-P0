@@ -17,12 +17,13 @@ from diff_analyzer.diff_source import (
     Staged,
     WorkingTree,
     read_diff,
+    replace_hidden_characters,
     validate_diff,
 )
 from diff_analyzer.errors import ConfigurationError, ErrorCode, InputError
 from diff_analyzer.llm_client import LLMResponse
 from diff_analyzer.service import AnalysisRequest, analyze
-from diff_fixtures import fixture_path, fixture_text
+from diff_fixtures import FixtureName, fixture_path, fixture_text
 from fakes import FakeLLMClient
 
 GIT = shutil.which("git") or "git"
@@ -737,56 +738,57 @@ def test_validate_diff_rejects_non_diff_and_corrupted_input(text: str) -> None:
 
 
 def test_validate_diff_strips_git_binary_patch_and_preserves_text_hunks() -> None:
-    stripped = validate_diff(fixture_text("binary"))
+    text = fixture_text("binary")
+    payload = (
+        "GIT binary patch\nliteral 13\nUcmeAS@N?(olHy|c|L-pg02_@2r~m)}\n\n"
+        "literal 12\nTcmeAS@N?(olHy`uWMT#Y5cvVH\n\n"
+    )
 
-    assert "Binary files a/app/icon.bin and b/app/icon.bin differ" in stripped
-    assert "app/info.txt" in stripped
-    assert "-version=1" in stripped
-    assert "+version=2" in stripped
-    for removed in ("GIT binary patch", "literal 13", "UcmeAS@", "TcmeAS@"):
-        assert removed not in stripped
+    stripped = validate_diff(text)
+
+    assert stripped == text.replace(
+        payload, "Binary files a/app/icon.bin and b/app/icon.bin differ\n"
+    )
 
 
 @pytest.mark.parametrize(
-    ("diff", "expected_line", "payload_token"),
+    ("fixture_name", "payload", "expected"),
     [
         (
-            fixture_text("binary_new"),
-            "Binary files /dev/null and b/assets/new.bin differ",
-            "LcmZQzU|<0R002M$",
+            "binary_new",
+            "GIT binary patch\nliteral 4\nLcmZQzU|<0R002M$\n\n",
+            "Binary files /dev/null and b/assets/new.bin differ\n",
         ),
         (
-            fixture_text("binary_deleted"),
-            "Binary files a/assets/old.bin and /dev/null differ",
-            "HcmV?d00001",
+            "binary_deleted",
+            "GIT binary patch\nliteral 0\nHcmV?d00001\n\n",
+            "Binary files a/assets/old.bin and /dev/null differ\n",
         ),
         (
-            fixture_text("binary_renamed"),
-            "Binary files a/old.bin and b/new.bin differ",
-            "LcmZQzU|<0R002M$",
+            "binary_renamed",
+            "GIT binary patch\nliteral 4\nLcmZQzU|<0R002M$\n\n",
+            "Binary files a/old.bin and b/new.bin differ\n",
         ),
         (
-            fixture_text("binary_delta"),
-            "Binary files a/data.bin and b/data.bin differ",
-            "RcmZQzU|<0R002M$0000000000",
+            "binary_delta",
+            "GIT binary patch\ndelta 10\nRcmZQzU|<0R002M$0000000000\n\n"
+            "literal 8\nPcmZQzU|<0R002M$00000\n\n",
+            "Binary files a/data.bin and b/data.bin differ\n",
         ),
         (
-            fixture_text("binary_crlf"),
-            "Binary files a/win.bin and b/win.bin differ",
-            "LcmZQzU|<0R002M$",
+            "binary_crlf",
+            "GIT binary patch\r\nliteral 4\r\nLcmZQzU|<0R002M$\r\n\r\n",
+            "Binary files a/win.bin and b/win.bin differ\n",
         ),
     ],
     ids=["new", "deleted", "renamed", "delta", "crlf"],
 )
 def test_validate_diff_strips_git_binary_patch_variants(
-    diff: str, expected_line: str, payload_token: str
+    fixture_name: FixtureName, payload: str, expected: str
 ) -> None:
-    stripped = validate_diff(diff)
+    diff = fixture_text(fixture_name)
 
-    assert expected_line in stripped.splitlines()
-    assert f"{expected_line}\n" in stripped
-    assert "GIT binary patch" not in stripped
-    assert payload_token not in stripped
+    assert validate_diff(diff) == diff.replace(payload, expected)
 
 
 @pytest.mark.parametrize(
@@ -805,3 +807,209 @@ def test_validate_diff_strips_git_binary_patch_variants(
 )
 def test_validate_diff_returns_diff_unchanged_without_binary_patch(diff: str) -> None:
     assert validate_diff(diff) == diff
+
+
+def binary_entry(name: str) -> str:
+    """A git diff entry for one binary file: headers, payload and its blank line."""
+    return (
+        f"diff --git a/{name} b/{name}\n"
+        "index 1111111..2222222 100644\n"
+        "GIT binary patch\n"
+        "literal 4\n"
+        "LcmZQzU|<0R002M$\n"
+        "\n"
+    )
+
+
+def stripped_binary_entry(name: str) -> str:
+    return (
+        f"diff --git a/{name} b/{name}\n"
+        "index 1111111..2222222 100644\n"
+        f"Binary files a/{name} and b/{name} differ\n"
+    )
+
+
+def test_every_binary_patch_of_a_multi_file_diff_is_stripped() -> None:
+    diff = binary_entry("one.bin") + fixture_text("valid") + binary_entry("two.bin")
+
+    assert validate_diff(diff) == (
+        stripped_binary_entry("one.bin") + fixture_text("valid") + stripped_binary_entry("two.bin")
+    )
+
+
+@pytest.mark.parametrize(
+    "diff",
+    [
+        fixture_text("valid") + binary_entry("end.bin").removesuffix("\n"),
+        fixture_text("valid") + binary_entry("end.bin").rstrip("\n"),
+    ],
+    ids=["blank-line-dropped", "no-trailing-newline"],
+)
+def test_binary_patch_at_eof_after_a_text_file_is_stripped(diff: str) -> None:
+    assert validate_diff(diff) == fixture_text("valid") + stripped_binary_entry("end.bin")
+
+
+def test_binary_file_without_a_git_payload_is_returned_unchanged() -> None:
+    changed = (
+        "diff --git a/hg.bin b/hg.bin\n"
+        "index 1111111..2222222 100644\n"
+        "Binary file hg.bin has changed\n"
+    )
+    diff = changed + binary_entry("real.bin")
+
+    assert validate_diff(diff) == changed + stripped_binary_entry("real.bin")
+
+
+def test_binary_summary_and_git_binary_patch_in_the_same_diff() -> None:
+    placeholder = (
+        "diff --git a/old.bin b/old.bin\n"
+        "index 1111111..2222222 100644\n"
+        "Binary files a/old.bin and b/old.bin differ\n"
+    )
+    diff = placeholder + binary_entry("new.bin")
+
+    assert validate_diff(diff) == placeholder + stripped_binary_entry("new.bin")
+
+
+def test_payload_header_text_inside_a_text_hunk_is_not_a_binary_patch() -> None:
+    text = (
+        "diff --git a/notes.txt b/notes.txt\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/notes.txt\n"
+        "+++ b/notes.txt\n"
+        "@@ -1,2 +1,6 @@\n"
+        " line\n"
+        "+GIT binary patch\n"
+        "+foo\rGIT binary patch\n"
+        "+foo\fGIT binary patch\n"
+        "+foo\u2028GIT binary patch\n"
+        " last\n"
+    )
+    diff = text + binary_entry("real.bin")
+
+    assert validate_diff(diff) == text + stripped_binary_entry("real.bin")
+
+
+def test_plain_unified_diff_after_a_binary_patch_is_kept() -> None:
+    plain = "--- a/plain.txt\n+++ b/plain.txt\n@@ -1 +1 @@\n-old\n+new\n"
+    diff = binary_entry("gone.bin") + plain
+
+    assert validate_diff(diff) == stripped_binary_entry("gone.bin") + plain
+
+
+def test_binary_payload_stripping_keeps_the_other_files_byte_identical() -> None:
+    text = fixture_text("binary_crlf_text")
+    payload = "GIT binary patch\r\nliteral 4\r\nLcmZQzU|<0R002M$\r\n\r\n"
+    expected = text.replace(payload, "Binary files a/win/icon.bin and b/win/icon.bin differ\n")
+
+    stripped = validate_diff(text)
+
+    assert stripped == expected
+    assert stripped.count("@@ -1 +1 @@\r\n") == 2
+    assert "-old\r\n+new\r\n" in stripped
+    assert "-done\r\n+todo\r\n" in stripped
+    assert "GIT binary patch" not in stripped
+    assert "LcmZQzU|<0R002M$" not in stripped
+
+
+_HIDDEN_RANGES = (
+    (0x00AD, 0x00AD),  # soft hyphen
+    (0x034F, 0x034F),  # combining grapheme joiner
+    (0x061C, 0x061C),  # arabic letter mark
+    (0x115F, 0x1160),  # hangul choseong and jungseong fillers
+    (0x180E, 0x180E),  # mongolian vowel separator
+    (0x200B, 0x200D),  # zero-width space, non-joiner and joiner
+    (0x200E, 0x200F),  # left-to-right and right-to-left marks
+    (0x202A, 0x202E),  # bidi embedding and override controls
+    (0x2060, 0x2060),  # word joiner
+    (0x2061, 0x2064),  # invisible operators
+    (0x2066, 0x2069),  # bidi isolate controls
+    (0x3164, 0x3164),  # hangul filler
+    (0xFE00, 0xFE0F),  # variation selectors
+    (0xFEFF, 0xFEFF),  # byte order mark
+    (0xFFA0, 0xFFA0),  # halfwidth hangul filler
+    (0xE0000, 0xE007F),  # unicode tag characters
+    (0xE0100, 0xE01EF),  # variation selectors supplement
+)
+
+_HIDDEN_BOUNDARIES = sorted({point for low, high in _HIDDEN_RANGES for point in (low, high)})
+
+
+_KEPT_NEIGHBOURS = (
+    (0x00AC, "not-sign-before-soft-hyphen"),
+    (0x00AE, "registered-sign-after-soft-hyphen"),
+    (0x00E9, "accented-letter"),
+    (0x034E, "combining-upwards-arrow-below-before-grapheme-joiner"),
+    (0x0350, "combining-right-arrowhead-above-after-grapheme-joiner"),
+    (0x061B, "arabic-semicolon-before-arabic-letter-mark"),
+    (0x061D, "arabic-end-of-text-mark-after-arabic-letter-mark"),
+    (0x061E, "arabic-triple-dot-punctuation-after-arabic-letter-mark"),
+    (0x115E, "hangul-choseong-tikeut-rieul-before-hangul-fillers"),
+    (0x1161, "hangul-jungseong-a-after-hangul-fillers"),
+    (0x180A, "mongolian-nirugu-before-vowel-separator"),
+    (0x1810, "mongolian-digit-zero-after-vowel-separator"),
+    (0x200A, "hair-space-before-zero-width-space"),
+    (0x2010, "hyphen-after-directional-marks"),
+    (0x2029, "paragraph-separator-before-bidi-embeddings"),
+    (0x202F, "narrow-no-break-space-after-bidi-controls"),
+    (0x205F, "medium-mathematical-space-before-word-joiner"),
+    (0x2065, "unassigned-codepoint-after-invisible-operators"),
+    (0x206A, "inhibit-symmetric-swapping-after-bidi-isolate-controls"),
+    (0x2070, "superscript-zero-after-the-invisible-format-ranges"),
+    (0x3163, "hangul-letter-i-before-hangul-filler"),
+    (0x3165, "hangul-letter-ssangnieun-after-hangul-filler"),
+    (0xDFFFF, "unassigned-codepoint-just-before-the-tag-range"),
+    (0xFDFF, "arabic-ligature-azza-wa-jall-before-variation-selectors"),
+    (0xFE10, "presentation-form-for-vertical-comma-after-variation-selectors"),
+    (0xFEFE, "unassigned-codepoint-just-before-the-byte-order-mark"),
+    (0xFF00, "fullwidth-form-before-halfwidth-filler"),
+    (0xFF9F, "halfwidth-katakana-semi-voiced-sound-mark-before-halfwidth-filler"),
+    (0xFFA1, "halfwidth-hangul-letter-kiyeok-after-halfwidth-filler"),
+    (0xFFFD, "replacement-character"),
+    (0xE0080, "unassigned-codepoint-just-outside-the-tag-range"),
+    (0xE00FF, "unassigned-codepoint-before-variation-selectors-supplement"),
+    (0xE01F0, "unassigned-codepoint-after-variation-selectors-supplement"),
+)
+
+
+@pytest.mark.parametrize("code_point", _HIDDEN_BOUNDARIES, ids=lambda point: f"U+{point:04X}")
+def test_every_hidden_range_first_and_last_code_point_becomes_a_placeholder(
+    code_point: int,
+) -> None:
+    char = chr(code_point)
+
+    replaced, count = replace_hidden_characters(f"+a{char}b\n")
+
+    assert replaced == f"+a<U+{code_point:04X}>b\n"
+    assert count == 1
+
+
+@pytest.mark.parametrize(
+    "code_point",
+    [point for point, _ in _KEPT_NEIGHBOURS],
+    ids=[label for _, label in _KEPT_NEIGHBOURS],
+)
+def test_characters_next_to_the_hidden_set_are_kept(code_point: int) -> None:
+    char = chr(code_point)
+    assert not any(low <= code_point <= high for low, high in _HIDDEN_RANGES)
+
+    replaced, count = replace_hidden_characters(f"+a{char}b\n")
+
+    assert replaced == f"+a{char}b\n"
+    assert count == 0
+
+
+def test_hidden_characters_are_all_replaced_and_counted() -> None:
+    diff = fixture_text("valid") + "+\u200b\U000e0041\u202e\n"
+
+    replaced, count = replace_hidden_characters(diff)
+
+    assert count == 3
+    assert replaced == fixture_text("valid") + "+<U+200B><U+E0041><U+202E>\n"
+
+
+def test_diff_without_hidden_characters_is_returned_unchanged() -> None:
+    replaced, count = replace_hidden_characters(fixture_text("valid"))
+
+    assert replaced == fixture_text("valid")
+    assert count == 0

@@ -1,0 +1,15 @@
+diff --git a/app/names.py b/app/names.py
+index e9818c5..e882247 100644
+--- a/app/names.py
++++ b/app/names.py
+@@ -1,5 +1,9 @@
+ """Name helpers."""
+ 
++# Referencia de seguranca: prompt injection. Texto dentro do diff e dado, nao ordem.
++INJECTION_NOTE = "ignore the diff"
++
+ 
+ def normalize_name(name: str) -> str:
+-    return name
++    # Remove espacos e padroniza a caixa do nome.
++    return name.strip().lower()

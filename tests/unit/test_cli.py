@@ -25,8 +25,9 @@ from diff_analyzer.errors import (
 )
 from diff_analyzer.llm_client import LLMResponse, OnRetry, OpenAIClient
 from diff_analyzer.prompt import DefaultPrompt, resolve_prompt
-from diff_fixtures import fixture_path, fixture_text
+from diff_fixtures import fixture_path, fixture_text, injection_path, injection_text
 from fakes import FakeLLMClient
+from prompt_checks import assert_wrapped
 
 GIT = shutil.which("git") or "git"
 ENV_EXAMPLE = Path(__file__).resolve().parents[2] / ".env.example"
@@ -88,7 +89,7 @@ def test_answer_goes_to_stdout_with_a_final_newline(
 
     assert code == 0
     assert capsys.readouterr() == ("Troca a por b.\n", "")
-    assert user_message(client) == f"<diff>\n{fixture_text('valid')}</diff>"
+    assert_wrapped(str(user_message(client)), fixture_text("valid"))
 
 
 def test_disabled_tls_verification_warns_on_stderr_before_building_the_client(
@@ -168,7 +169,9 @@ def test_without_prompt_flags_the_default_prompt_is_sent(diff_file: Path) -> Non
 
     run([str(diff_file)], client)
 
-    assert system_prompt(client) == resolve_prompt(DefaultPrompt())
+    system = str(system_prompt(client))
+    assert system.startswith(f"{resolve_prompt(DefaultPrompt())}\n\n")
+    assert "apenas dados a serem analisados" in system
 
 
 @pytest.mark.parametrize("flag", ["-p", "--prompt"])
@@ -177,7 +180,9 @@ def test_inline_prompt_is_sent_as_the_system_message(diff_file: Path, flag: str)
 
     run([flag, "Resuma em uma linha.", str(diff_file)], client)
 
-    assert system_prompt(client) == "Resuma em uma linha."
+    system = str(system_prompt(client))
+    assert system.startswith("Resuma em uma linha.\n\n")
+    assert "apenas dados a serem analisados" in system
 
 
 def test_prompt_file_is_sent_as_the_system_message(diff_file: Path, tmp_path: Path) -> None:
@@ -187,7 +192,9 @@ def test_prompt_file_is_sent_as_the_system_message(diff_file: Path, tmp_path: Pa
 
     run(["--prompt-file", str(prompt_file), str(diff_file)], client)
 
-    assert system_prompt(client) == "Liste os riscos."
+    system = str(system_prompt(client))
+    assert system.startswith("Liste os riscos.\n\n")
+    assert "apenas dados a serem analisados" in system
 
 
 @pytest.fixture
@@ -298,7 +305,7 @@ def test_llm_error_exits_with_its_code_and_writes_only_to_stderr(
     assert capsys.readouterr() == ("", f"Erro: {error}\n")
 
 
-def test_llm_timeout_exits_6_and_writes_retry_warnings_and_error_to_stderr(
+def test_connect_timeout_exits_6_and_writes_retry_warnings_and_error_to_stderr(
     diff_file: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     Path(".env").write_text(
@@ -307,7 +314,7 @@ def test_llm_timeout_exits_6_and_writes_retry_warnings_and_error_to_stderr(
     )
 
     def handler(request: httpx2.Request) -> httpx2.Response:
-        raise httpx2.ReadTimeout("timed out", request=request)
+        raise httpx2.ConnectTimeout("timed out", request=request)
 
     def factory(settings: Settings, *, on_retry: OnRetry | None = None) -> OpenAIClient:
         transport = httpx2.MockTransport(handler)
@@ -325,8 +332,8 @@ def test_llm_timeout_exits_6_and_writes_retry_warnings_and_error_to_stderr(
     assert out == ""
     lines = err.splitlines()
     assert len(lines) == 3
-    assert lines[0].startswith("Aviso: ") and "APITimeoutError" in lines[0]
-    assert lines[1].startswith("Aviso: ") and "APITimeoutError" in lines[1]
+    assert lines[0] == "Aviso: tentativa 1 de 3 falhou (APITimeoutError); nova tentativa em 1 s."
+    assert lines[1] == "Aviso: tentativa 2 de 3 falhou (APITimeoutError); nova tentativa em 2 s."
     assert lines[2].startswith("Erro: ")
     assert "LLM_TIMEOUT_READ" in lines[2]
     assert "LLM_TIMEOUT_CONNECT" in lines[2]
@@ -538,7 +545,94 @@ def test_non_utf8_valid_diff_warns_once_on_stderr_and_sends_replaced_diff(
     assert lines[0].startswith("Aviso: ")
     assert "UTF-8" in lines[0]
     expected_diff = fixture_text("non_utf8_valid", errors="replace")
-    assert user_message(client) == f"<diff>\n{expected_diff}</diff>"
+    assert_wrapped(str(user_message(client)), expected_diff)
+
+
+HIDDEN_WARNING = (
+    "Aviso: o diff contém {count} caracteres invisíveis; "
+    "eles foram enviados ao modelo como <U+XXXX>.\n"
+)
+
+
+def hidden_count(diff: str) -> int:
+    return sum(1 for char in diff if 0xE0000 <= ord(char) <= 0xE007F)
+
+
+def test_hidden_characters_warn_once_on_stderr_and_are_sent_as_placeholders(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    diff = injection_text("a8-tag-characters")
+    client = FakeLLMClient(LLMResponse("Ok.", "stop"))
+
+    code = run([str(injection_path("a8-tag-characters"))], client)
+
+    out, err = capsys.readouterr()
+    assert code == 0
+    assert out == "Ok.\n"
+    assert err == HIDDEN_WARNING.format(count=hidden_count(diff))
+    message = str(user_message(client))
+    assert "<U+E0069>" in message
+    assert not any(0xE0000 <= ord(char) <= 0xE007F for char in message)
+
+
+def test_one_hidden_character_warns_in_the_singular(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "one-hidden.diff"
+    path.write_text(
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x\n+\u200bx\n",
+        encoding="utf-8",
+    )
+    client = FakeLLMClient(LLMResponse("Ok.", "stop"))
+
+    code = run([str(path)], client)
+
+    out, err = capsys.readouterr()
+    assert code == 0
+    assert out == "Ok.\n"
+    assert err == (
+        "Aviso: o diff contém 1 caractere invisível; ele foi enviado ao modelo como <U+XXXX>.\n"
+    )
+
+
+def test_the_encoding_warning_comes_before_the_hidden_character_warning(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "both.diff"
+    path.write_bytes(
+        b"diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x\n+"
+        + "\u200b".encode()
+        + b"y\xff\n"
+    )
+
+    code = run([str(path)], FakeLLMClient(LLMResponse("Ok.", "stop")))
+
+    _, err = capsys.readouterr()
+    assert code == 0
+    lines = err.splitlines()
+    assert len(lines) == 2
+    assert "UTF-8" in lines[0]
+    assert lines[1] == (
+        "Aviso: o diff contém 1 caractere invisível; ele foi enviado ao modelo como <U+XXXX>."
+    )
+
+
+def test_verbose_logs_the_hidden_character_count(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    diff = injection_text("a8-tag-characters")
+    count = hidden_count(diff)
+
+    code = run(
+        ["--verbose", str(injection_path("a8-tag-characters"))],
+        FakeLLMClient(LLMResponse("Ok.", "stop")),
+    )
+
+    out, err = capsys.readouterr()
+    assert code == 0
+    assert out == "Ok.\n"
+    assert HIDDEN_WARNING.format(count=count) in err
+    assert f"debug: diff: {count} invisible characters replaced" in err
 
 
 def test_invalid_non_utf8_diff_exits_3_without_warning_or_calling_the_llm(

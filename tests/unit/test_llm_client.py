@@ -40,7 +40,9 @@ def in_tmp_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
 
 
-def completion(content: str | None = "Análise.", finish_reason: str = "stop") -> httpx2.Response:
+def completion(
+    content: str | None = "Análise.", finish_reason: str | None = "stop"
+) -> httpx2.Response:
     return httpx2.Response(
         200,
         json={
@@ -112,6 +114,14 @@ def test_tls_verification_can_be_disabled_for_untrusted_mismatched_certificate(
 def _ignore_delay(_: float) -> None:
     # Tests must never wait for the retry backoff.
     pass
+
+
+def api_timeout(
+    request: httpx2.Request, cause: httpx2.TimeoutException | None
+) -> openai.APITimeoutError:
+    error = openai.APITimeoutError(request=request)
+    error.__cause__ = cause
+    return error
 
 
 def client_for(
@@ -209,10 +219,10 @@ def test_only_a_length_finish_reason_means_truncated(
     assert LLMResponse("Ok.", finish_reason).truncated is truncated
 
 
-@pytest.mark.parametrize("finish_reason", ["stop", "length"])
+@pytest.mark.parametrize("finish_reason", ["stop", None])
 @pytest.mark.parametrize("content", [None, "", " \n\t "], ids=["null", "empty", "blank"])
 def test_empty_answer_is_a_response_error_naming_the_model(
-    content: str | None, finish_reason: str
+    content: str | None, finish_reason: str | None
 ) -> None:
     settings = Settings(model="modelo:3b", auth="none")
     client = client_for(settings, lambda _: completion(content, finish_reason))
@@ -222,6 +232,23 @@ def test_empty_answer_is_a_response_error_naming_the_model(
 
     assert excinfo.value.code is ErrorCode.LLM_EMPTY_RESPONSE
     assert "modelo:3b" in str(excinfo.value)
+    assert excinfo.value.__suppress_context__
+
+
+@pytest.mark.parametrize("content", [None, "", " \n\t "], ids=["null", "empty", "blank"])
+def test_no_answer_at_the_output_limit_names_the_setting_to_raise(content: str | None) -> None:
+    settings = Settings(model="modelo:3b", auth="none")
+    client = client_for(settings, lambda _: completion(content, "length"))
+
+    with pytest.raises(LLMResponseError) as excinfo:
+        client.complete(MESSAGES)
+
+    assert excinfo.value.code is ErrorCode.LLM_OUTPUT_LIMIT_REACHED
+    assert excinfo.value.exit_code == 7
+    assert str(excinfo.value) == (
+        "O modelo modelo:3b atingiu o limite de tokens antes de produzir uma resposta. "
+        "Aumente LLM_MAX_OUTPUT_TOKENS no .env."
+    )
     assert excinfo.value.__suppress_context__
 
 
@@ -314,8 +341,8 @@ def test_connection_failure_is_retried_twice_then_unreachable(
     assert len(requests) == 3
     assert sleeps == [1, 2]
     assert retries == [
-        RetryEvent(1, 2, "APIConnectionError", 1),
-        RetryEvent(2, 2, "APIConnectionError", 2),
+        RetryEvent(1, 3, "APIConnectionError", 1),
+        RetryEvent(2, 3, "APIConnectionError", 2),
     ]
     assert excinfo.value.code is ErrorCode.LLM_CONNECTION_FAILED
     assert "APIConnectionError" in str(excinfo.value)
@@ -325,9 +352,11 @@ def test_connection_failure_is_retried_twice_then_unreachable(
 
 
 @pytest.mark.parametrize(
-    "timeout_error", [httpx2.ReadTimeout, httpx2.ConnectTimeout], ids=["read", "connect"]
+    "timeout_error",
+    [httpx2.ConnectTimeout, httpx2.WriteTimeout, httpx2.PoolTimeout],
+    ids=["connect", "write", "pool"],
 )
-def test_timeout_is_retried_twice_then_unreachable_with_the_timeout_message(
+def test_timeout_before_the_endpoint_can_answer_is_retried_twice_then_unreachable(
     timeout_error: type[httpx2.TimeoutException], capsys: pytest.CaptureFixture[str]
 ) -> None:
     requests: list[httpx2.Request] = []
@@ -345,8 +374,8 @@ def test_timeout_is_retried_twice_then_unreachable_with_the_timeout_message(
     assert len(requests) == 3
     assert sleeps == [1, 2]
     assert retries == [
-        RetryEvent(1, 2, "APITimeoutError", 1),
-        RetryEvent(2, 2, "APITimeoutError", 2),
+        RetryEvent(1, 3, "APITimeoutError", 1),
+        RetryEvent(2, 3, "APITimeoutError", 2),
     ]
     assert excinfo.value.code is ErrorCode.LLM_TIMEOUT
     assert excinfo.value.exit_code == 6
@@ -356,6 +385,54 @@ def test_timeout_is_retried_twice_then_unreachable_with_the_timeout_message(
     assert "LLM_TIMEOUT_READ" in message
     assert "LLM_TIMEOUT_CONNECT" in message
     assert capsys.readouterr() == ("", "")
+
+
+def test_read_timeout_is_not_retried(capsys: pytest.CaptureFixture[str]) -> None:
+    requests: list[httpx2.Request] = []
+    sleeps: list[float] = []
+    retries: list[RetryEvent] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        raise httpx2.ReadTimeout("timed out", request=request)
+
+    settings = Settings(base_url="http://llm.test:8000/v1", model="modelo:3b", auth="none")
+    with pytest.raises(LLMUnreachableError) as excinfo:
+        client_for(settings, handler, sleeps.append, retries.append).complete(MESSAGES)
+
+    assert len(requests) == 1
+    assert sleeps == []
+    assert retries == []
+    assert excinfo.value.code is ErrorCode.LLM_TIMEOUT
+    assert str(excinfo.value) == (
+        "O LLM em http://llm.test:8000 não respondeu a tempo (APITimeoutError). "
+        "Aumente LLM_TIMEOUT_READ ou LLM_TIMEOUT_CONNECT no .env."
+    )
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize(
+    "cause",
+    [None, httpx2.TimeoutException("timed out")],
+    ids=["no-cause", "unknown-cause"],
+)
+def test_timeout_without_a_recognisable_cause_is_not_retried(
+    cause: httpx2.TimeoutException | None,
+) -> None:
+    requests: list[httpx2.Request] = []
+    retries: list[RetryEvent] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        raise api_timeout(request, cause)
+
+    settings = Settings(model="modelo:3b", auth="none")
+    with pytest.raises(LLMUnreachableError) as excinfo:
+        client_for(settings, handler, _ignore_delay, retries.append).complete(MESSAGES)
+
+    assert len(requests) == 1
+    assert retries == []
+    assert excinfo.value.code is ErrorCode.LLM_TIMEOUT
 
 
 def test_unmapped_http_error_is_a_generic_response_error_naming_model_and_status() -> None:
@@ -371,6 +448,32 @@ def test_unmapped_http_error_is_a_generic_response_error_naming_model_and_status
     assert "422" in message
     assert "UnprocessableEntityError" in message
     assert excinfo.value.__cause__ is None
+    assert excinfo.value.__suppress_context__
+
+
+def test_an_sdk_error_outside_status_and_connection_is_a_generic_response_error() -> None:
+    requests: list[httpx2.Request] = []
+    retries: list[RetryEvent] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        response = httpx2.Response(200, json={}, request=request)
+        raise openai.APIResponseValidationError(
+            response, f"invalid {SENTINEL}", message=f"bad data {SENTINEL}"
+        )
+
+    settings = Settings(model="modelo:3b", auth="none")
+    with pytest.raises(LLMResponseError) as excinfo:
+        client_for(settings, handler, _ignore_delay, retries.append).complete(MESSAGES)
+
+    assert excinfo.value.exit_code == 7
+    assert excinfo.value.code is ErrorCode.LLM_HTTP_ERROR
+    assert str(excinfo.value) == (
+        "O LLM retornou erro para o modelo modelo:3b (APIResponseValidationError)."
+    )
+    assert SENTINEL not in str(excinfo.value)
+    assert len(requests) == 1
+    assert retries == []
     assert excinfo.value.__suppress_context__
 
 
@@ -417,8 +520,8 @@ def test_rate_limit_or_server_error_is_retried_twice_then_says_the_llm_is_unavai
     assert len(requests) == 3
     assert sleeps == [1, 2]
     assert retries == [
-        RetryEvent(1, 2, f"HTTP {status}", 1),
-        RetryEvent(2, 2, f"HTTP {status}", 2),
+        RetryEvent(1, 3, f"HTTP {status}", 1),
+        RetryEvent(2, 3, f"HTTP {status}", 2),
     ]
     assert excinfo.value.code is ErrorCode.LLM_UNAVAILABLE
     message = str(excinfo.value)
@@ -522,7 +625,7 @@ def test_a_success_after_one_failure_returns_the_answer_and_reports_one_retry(
     assert client.complete(MESSAGES) == LLMResponse("Análise.", "stop")
     assert responses == []
     assert sleeps == [1]
-    assert retries == [RetryEvent(1, 2, "HTTP 503", 1)]
+    assert retries == [RetryEvent(1, 3, "HTTP 503", 1)]
     assert capsys.readouterr() == ("", "")
 
 
