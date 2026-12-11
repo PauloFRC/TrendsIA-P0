@@ -97,6 +97,19 @@ def test_binary_variant_fixtures_contain_git_binary_patch_markers() -> None:
     assert b"\r\n" in fixture_bytes("binary_crlf")
 
 
+def test_binary_crlf_text_fixture_mixes_crlf_text_files_and_a_binary_payload() -> None:
+    raw = fixture_bytes("binary_crlf_text")
+    diff = fixture_text("binary_crlf_text")
+    patch = PatchSet(diff.replace("\r\n", "\n"))
+
+    assert b"\r\n" in raw
+    assert b"\n" not in raw.replace(b"\r\n", b"")
+    assert len(patch) == 3
+    assert [patched.is_binary_file for patched in patch] == [False, True, False]
+    assert diff.count("@@ -1 +1 @@") == 2
+    assert "GIT binary patch" in diff
+
+
 def test_format_patch_and_literal_binary_marker_fixtures_are_valid_text_diffs() -> None:
     format_patch = fixture_text("format_patch")
     assert format_patch.startswith("From ")
