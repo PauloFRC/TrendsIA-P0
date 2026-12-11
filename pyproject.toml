@@ -42,14 +42,13 @@ mypy_path = ["src", "tests"]
 testpaths = ["tests"]
 pythonpath = ["tests"]
 addopts = ["--import-mode=importlib", "--strict-markers", "-m", "not live"]
-markers = ["live: requires a real LLM endpoint; excluded by default, run with -m live"]
+markers = ["live: requires a real LLM endpoint. Run with -m live"]
 
 [tool.coverage.run]
 source = ["diff_analyzer"]
 branch = true
 
 [tool.coverage.report]
-# "Over 90%": coverage fails when round(total, 2) < 90.01, so exactly 90.00% fails.
 fail_under = 90.01
 precision = 2
 show_missing = true

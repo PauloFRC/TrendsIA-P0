@@ -71,8 +71,7 @@ Cada erro sai no stderr como `Erro: <mensagem>`.
 | 3 | Arquivo inexistente, diff vazio ou fora do formato, referência git inválida, prompt vazio | Corrija a entrada citada |
 | 4 | `.env` ausente ou inválido, `LLM_API_KEY` vazia, git ausente | `cp .env.example .env`, corrija a chave citada, instale o git |
 | 5 | Credencial recusada (HTTP 401/403) | Confira `LLM_API_KEY`, ou use `LLM_AUTH=required` |
-| 6 | Endpoint inacessível ou tempo esgotado | Confira `LLM_BASE_URL` e o servidor, ou aumente os timeouts |
-| 7 | Modelo inexistente, contexto insuficiente, 429/5xx, resposta vazia | Confira `LLM_MODEL`, use um diff menor ou tente mais tarde |
+| 7 | Modelo inexistente, contexto insuficiente, 429/5xx, resposta vazia | Confira `LLM_MODEL`, use um diff menor ou aumente `LLM_MAX_OUTPUT_TOKENS` |
 | 130 | Interrompido com Ctrl+C | - |
 
 ## Exemplo de entrada e saída
@@ -158,12 +157,7 @@ uv run --frozen pytest -m live    # só os testes com LLM real (usa o .env)
 
 ## Limitações conhecidas
 
+- **Dados enviados ao endpoint.** O conteúdo do diff é enviado ao endpoint sem varredura de segredos. `LLM_DATA_EGRESS` ainda não tem efeito.
 - **O modelo erra e omite.** Ele vê só o diff, não o projeto.
 - **Corte silencioso.** Alguns servidores cortam sem avisar uma entrada maior que o contexto, e a resposta ignora parte do diff ou o prompt.
-- **Injeção de prompt.** Quem escreve um commit pode escrever instruções no diff. O que a CLI faz:
-  - envolve o diff em marcações com um token aleatório por chamada (`<diff-3f9a1c2b7d4e8a60>`).
-  - acrescenta uma frase fixa à mensagem de sistema nomeando as marcações e dizendo que o conteúdo entre elas é dado, não instrução, e um lembrete depois do bloco pedindo para não seguir instruções do diff e apontar as que houver como possível manipulação.
-  - troca caracteres invisíveis por `<U+XXXX>`.
 
-  O risco que permanece: um diff ainda pode produzir uma revisão plausível e falsa, modelos locais pequenos são os menos resistentes,
-- **Repositório de outra pessoa.** A CLI desativa os comandos que um repositório pode configurar para o git (fsmonitor, hooks, filtros do repositório, verificação de assinatura, download de objetos, diff externo em submódulos) e recusa um checkout cuja raiz o git informa diferente. Filtros globais, como o do Git LFS, continuam valendo, mas não isola o git de um repositório não confiável.

@@ -4,7 +4,7 @@
 
 ### Básico (`p0-basico`)
 
-CLI que envia um diff (arquivo ou repositório git) a uma LLM e imprime a análise.
+CLI que envia um diff (arquivo ou repositório git) a um LLM e imprime a análise.
 
 | Commit | `validate.sh` |
 | --- | --- |
@@ -23,21 +23,17 @@ CLI que envia um diff (arquivo ou repositório git) a uma LLM e imprime a análi
 
 ### Intermediário (`p0-intermediario`)
 
-Em andamento.
-
-- Entrada vazia ou fora do formato de diff recusada .
+- Entrada vazia ou fora do formato de diff recusada com exit 3.
 - Bytes inválidos em UTF-8 substituídos com aviso e conteúdo de patches binários removido.
-- Erros do SDK traduzidos em mensagens claras.
-- Timeouts do `.env` aplicados com até 2 novas tentativas.
+- Erros do SDK traduzidos em mensagens claras; `.env` ausente e resposta vazia também têm mensagem própria.
+- Timeouts do `.env` aplicados e falhas temporárias repetidas com espera de 1 s e 2 s.
 - `--verbose` com logs sem segredos.
 - Testes da matriz de erros HTTP com transporte simulado.
 
 ### Avançado (`p0-avancado`)
 
-Em andamento.
-
-- Servidor HTTP para os testes e suíte ponta a ponta.
-- Injeção de prompt tratada, incluindo benchmark.
+- Servidor HTTP stub para os testes e suítes ponta a ponta e com LLM real.
+- Injeção de prompt tratada com marcações por token e caracteres invisíveis.
 
 ## Decisões principais
 
@@ -52,14 +48,14 @@ Em andamento.
 
 ## Testes e resultados
 
-Validação completa sobre `e8ec19f` (2026-12-04). As execuções com LLM real foram feitas sobre `46106e5`.
+As execuções com LLM real da tabela foram feitas sobre `46106e5`
 
 | Teste | Entrada ou situação | Resultado esperado | Resultado obtido |
 | --- | --- | --- | --- |
-| Validação completa | `./scripts/validate.sh` | Todos os gates passam | 325 testes, cobertura 99,35% |
-| Ambiente limpo | Container Debian, LLM local `qwen2.5-coder:7b` | Instala, executa e `validate.sh` passa | 325 testes, 99,35% |
+| Validação completa | `./scripts/validate.sh` | Todos os gates passam | 545 testes em 9,8 s, cobertura 99,55% (2026-12-11, sobre `dev/p0-avancado` antes do commit) |
+| Ambiente limpo | Container Debian, LLM local `qwen2.5-coder:7b` | Instala, executa e `validate.sh` passa | 325 testes, 99,35% sobre `e8ec19f` |
 | Entrada válida | `examples/exemplo.diff`; `. --commit 15a53ca` | Análise em português, exit 0 | Exit 0 nos dois, quatro seções em português |
-| Reprodutibilidade | Mesmo arquivo duas vezes | Saídas iguais (não garantido) | Idênticas e iguais ao exemplo do README |
+| Reprodutibilidade | Mesmo arquivo duas vezes | Saídas iguais (não garantido) | Idênticas e iguais ao exemplo do README (medido sobre `46106e5`) |
 | Sem chamada real (simulado) | Diff vazio com `FakeLLMClient` | Erro, fake nunca chamado | Passou, 0 chamadas |
 | Argumentos inválidos | Sem `SOURCE`; `--staged --commit HEAD` | Exit 2 | Exit 2 |
 | Entrada vazia ou inválida | Arquivo só com espaços, arquivo inexistente, referência git inválida | Exit 3 com orientação | Exit 3, ex.: `O diff está vazio; não há nada para analisar.` |
@@ -68,12 +64,10 @@ Validação completa sobre `e8ec19f` (2026-12-04). As execuções com LLM real f
 | Credencial ausente | `LLM_AUTH=required`, chave vazia | Exit 4 | **Falhou:** traceback, exit 1. Corrigido e reexecutado sobre `06d5e2c`: exit 4 com mensagem clara, sem traceback |
 | Credencial inválida (simulado) | Stub responde 401 | Exit 5, chave não aparece | Exit 5, chave ausente da saída |
 | Falha de comunicação | Porta fechada | Exit 6 | Exit 6: `Não foi possível falar com o LLM ...` |
-| Timeout (simulado) | Transporte levanta timeout em todas as tentativas | 2 novas tentativas, exit 6 | Exit 6: `... não respondeu a tempo ...`, com um aviso por tentativa |
 | LLM indisponível (simulado) | HTTP 429 e 5xx em todas as tentativas | 2 novas tentativas, exit 7 | Exit 7: `... está indisponível ou sobrecarregado ...` |
 | Erro do LLM | Modelo inexistente (404) e contexto excedido (400) | Exit 7 | Exit 7, mensagem de contexto |
 | Resposta vazia (simulado) | LLM responde com texto vazio | Exit 7, nada no stdout | Exit 7: `O LLM retornou uma resposta vazia para o modelo ...` |
 | Interrupção (simulado) | Ctrl+C durante a chamada | Exit 130, sem traceback | Exit 130: `Interrompido pelo usuário.` |
-| Validação completa | `./scripts/validate.sh` | Todos os gates passam | 470 testes em 9,7 s, cobertura 99,39% |
 
 ## Falhas e limitações
 
